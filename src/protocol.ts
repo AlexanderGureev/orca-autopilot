@@ -3,6 +3,7 @@ export type Mark = 'done' | 'run' | 'ask' | 'fail' | 'wait' | 'cancel'
 
 export interface Task {
   id: string
+  /** Empty for a direct workflow: it is one task without a number. */
   key: string
   name: string
   mark: Mark
@@ -43,15 +44,23 @@ export interface Result {
   branch: string
   complete: boolean
   merged: boolean
+  /** Why the panel cannot merge it. */
+  obstacle?: 'partial' | 'branch' | 'diverged'
   /** The workspace opened for review, once the result is merged and it is no longer needed. */
   folder?: 'clean' | 'changed'
 }
 
 export interface Run {
   id: string
+  /** Task numbers of a queue or the name of a direct workflow. Empty for a queue without tasks. */
+  title: string
+  direct: boolean
+  ready: number
+  total: number
   phase: 'queued' | 'running' | 'paused' | 'stopped' | 'done' | 'cancelled'
   live: boolean
   since?: number
+  finishedAt?: number
   durationMs?: number
   tasks: Task[]
   open?: { task: string; steps: StepRow[] }
@@ -59,6 +68,21 @@ export interface Run {
   moreQuestions: number
   failure?: { task: string; step: string; reason: string }
   result?: Result
+}
+
+/** A line in the list of runs. */
+export interface Row {
+  id: string
+  title: string
+  open: boolean
+  mark: Mark
+  phase?: Run['phase']
+  /** Named only when it is not the branch of the project. */
+  branch?: string
+  ready?: number
+  total?: number
+  at?: number
+  merged?: boolean
 }
 
 /** What the panel showed when the person pressed. A command never goes to another project or run. */
@@ -70,11 +94,19 @@ export interface Target {
 export interface View {
   /** The workspace, unless it has no Autopilot project. */
   id?: string
-  kind: 'none' | 'empty' | 'run' | 'problem'
+  kind: 'none' | 'empty' | 'reading' | 'run' | 'problem'
   project: string
   branch: string
   problem?: { code: string; message: string }
   run?: Run
+  /** The shown run is not the current one: the person picked it in the list. */
+  picked?: boolean
+  /** Other open runs of this project that wait for an answer. */
+  asks: { id: string; title: string }[]
+  /** How many runs the project has, of all branches. */
+  runs: number
+  /** The list of runs while it is open. */
+  rows?: Row[]
   /** Other projects with an open question. */
   others: { id: string; name: string }[]
 }
@@ -95,6 +127,9 @@ declare module 'orca' {
     'view.get': { input: { locale: string }; output: View }
     /** Stays pending while the panel is on screen, so the worker follows details only then. */
     'panel.hold': { output: null }
+    'runs.list': { input: Target & { open: boolean }; output: Reply }
+    /** Null returns to the current run. */
+    'runs.pick': { input: { project: string; run: string | null }; output: Reply }
     'task.open': { input: Target & { id: string | null }; output: Reply }
     'run.answer': { input: Target & { question: string; text: string }; output: Reply }
     'run.decide': { input: Target & { question: string; approve: boolean }; output: Reply }

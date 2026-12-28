@@ -15,6 +15,17 @@ function span(ms: number, hour: string, minute: string, less: string): string {
   return [hours && `${hours} ${hour}`, minutes % 60 && `${minutes % 60} ${minute}`].filter(Boolean).join(' ')
 }
 
+/** Today by the time, yesterday by the word, older by the date. */
+function when(at: number, locale: string, now = Date.now()): string {
+  const day = (time: number) => new Date(time).setHours(0, 0, 0, 0)
+  const days = Math.round((day(now) - day(at)) / 86_400_000)
+  const time = new Date(at).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
+  if (days === 0) return time
+  if (days === 1) return `${new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(-1, 'day')}, ${time}`
+  const year = new Date(at).getFullYear() === new Date(now).getFullYear() ? undefined : 'numeric'
+  return new Date(at).toLocaleDateString(locale, { day: 'numeric', month: 'short', year })
+}
+
 const en = {
   noProject: ['No Autopilot here', 'The project needs an autopilot.toml file in its root.'],
   empty: ['The queue is empty', 'Add tasks and they will show up here.'],
@@ -65,6 +76,19 @@ const en = {
 
   screen: 'Graph and sessions',
   add: 'Add tasks',
+  runs: 'Runs',
+  now: 'Now',
+  earlier: 'Earlier',
+  toRuns: 'Runs',
+  toCurrent: 'To the current run',
+  runOf: (when: string) => `Run of ${when}`,
+  queue: 'Queue',
+  steps: (ready: number, total: number) => `${ready} of ${total} steps done`,
+  finished: 'Done',
+  inMain: 'merged',
+  notInMain: 'not merged',
+  otherBranch: (branch: string) => `This result belongs to ${branch}. Open that branch to merge it.`,
+  when,
   back: 'Back to the queue',
   choose: 'What to add to the queue',
   nothing: 'No free tasks.',
@@ -89,6 +113,7 @@ const en = {
   bar: { asks: 'needs an answer', stopped: 'stopped', of: (ready: number, total: number) => `${ready} of ${total}` },
   helpAnswer: (text: string) =>
     `An agent in an Autopilot run asked: “${text}”. Help me choose the answer: explain the options and what follows from them.`,
+  helpPast: 'Go through a finished Autopilot run: what was done, what the reviews sent back and what to look at in the result.',
   helpFailure: 'An Autopilot run has stopped. Explain why and suggest what to do next.',
   helpRules: (read: string) =>
     `Read this first:\n${read}\n\nDo not answer the question for me and do not control the run. The decision is mine.`
@@ -151,6 +176,19 @@ const ru: Words = {
 
   screen: 'Граф и сессии',
   add: 'Добавить задачи',
+  runs: 'Запуски',
+  now: 'Сейчас',
+  earlier: 'Раньше',
+  toRuns: 'Запуски',
+  toCurrent: 'К текущему',
+  runOf: (when) => `Запуск: ${when}`,
+  queue: 'Очередь',
+  steps: (ready, total) => `Готово шагов: ${ready} из ${total}`,
+  finished: 'Готово',
+  inMain: 'влито',
+  notInMain: 'не влито',
+  otherBranch: (branch) => `Это результат ветки ${branch}. Чтобы влить, откройте её.`,
+  when,
   back: 'Назад к очереди',
   choose: 'Что добавить в очередь',
   nothing: 'Свободных задач нет.',
@@ -175,6 +213,7 @@ const ru: Words = {
   bar: { asks: 'нужен ответ', stopped: 'остановлено', of: (ready, total) => `${ready} из ${total}` },
   helpAnswer: (text) =>
     `Агент в запуске Autopilot задал вопрос: «${text}». Помоги мне выбрать ответ: объясни варианты и последствия.`,
+  helpPast: 'Разбери завершённый запуск Autopilot: что сделано, что возвращали на доработку и на что обратить внимание в результате.',
   helpFailure: 'Запуск Autopilot остановился. Объясни причину и предложи, что сделать дальше.',
   helpRules: (read) =>
     `Сначала прочитай:\n${read}\n\nНе отвечай на вопрос за меня и не управляй запуском. Решение принимаю я.`

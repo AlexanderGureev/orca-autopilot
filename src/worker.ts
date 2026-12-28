@@ -1,44 +1,19 @@
-// Follows Autopilot in every open project and runs its commands for the panel. The worker keeps no
+// Shows Autopilot's runs in the panel and the status bar and runs its commands. The worker keeps no
 // run state of its own: a restart reads everything again from ap.
-import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
-import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ApError, call, follow, resolve, type Stream } from './ap.ts'
-import type { Failure, Item, Question, Reply, Target, View } from './protocol.ts'
+import type { Failure, Item, Question, Reply, Row, Target, View } from './protocol.ts'
+import { cli, exec, folder, isMerged, merge, obstacle, openFolder, spent, tidy, tips } from './results.ts'
+import { asks, current, Follower, type Project, type Run, short, shown } from './runs.ts'
 import { speak } from './text.ts'
-import { activeTask, type Definitions, question, resultName, run, steps, taskTitle } from './view.ts'
+import { activeTask, hasResult, question, row, run as runView, steps, taskTitle, title } from './view.ts'
 
-const exec = promisify(execFile)
-const FOCUSED_MS = 3_000
-const OTHERS_MS = 30_000
 const HOLD_MS = 100_000
 const HOLD_GAP_MS = 2_000
 
-interface Project {
-  id: string
-  name: string
-  path: string
-  branch: string
-  projectId?: string | null
-  runId?: string
-  summary?: any
-  definitions?: Definitions
-  stream?: Stream
-  timer?: ReturnType<typeof setTimeout>
-  problem?: { code: string; message: string }
-  checking?: boolean
-}
-
-const short = (branch: string | null | undefined) => (branch ?? '').replace('refs/heads/', '')
 const quoted = (text: string) => (/^[\w./:@-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`)
 // Orca passes plain JSON only and refuses a field that is present but undefined.
 const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value))
-const git = (cwd: string, ...args: string[]) => exec('git', args, { cwd }).then((r) => r.stdout.trim())
-const contains = (cwd: string, sha: string, ref: string) =>
-  git(cwd, 'merge-base', '--is-ancestor', sha, ref).then(() => true, () => false)
-const cli = () => process.env.ORCA_CLI_COMMAND ?? 'orca'
 
 let stopAll = () => {}
 export function deactivate(): void {
@@ -46,7 +21,6 @@ export function deactivate(): void {
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  const projects = new Map<string, Project>()
   // Terminals of this plugin by run.
   const drivers = new Map<string, string>()
   const screens = new Map<string, string>()
@@ -57,139 +31,53 @@ export default function activate(orca: OrcaWorkerApi): void {
   let focusName = ''
   let focusBranch = ''
   let holds = 0
-  let chosen: string | null | undefined
-  let shown: { id: string; question: Question } | undefined
+  let listing = false
+  /** The task the person opened or closed (null) in a run. */
+  let chosen: { run: string; task: string | null } | undefined
+  let asked: { id: string; question: Question } | undefined
   // The summary may still name a question for a moment after its answer.
   let answeredId: string | undefined
   let details: { job: string; cursor: number; data: any } | undefined
-  let merged: { key: string; value: boolean } | undefined
   let posted = ''
   let busy = false
   let again = false
   let closed = false
 
-  const current = () => (focused ? projects.get(focused) : undefined)
+  const runs = new Follower(orca, () => void refresh(), (project) =>
+    project.id !== focused || !holds ? undefined : listing ? 'list' : 'run')
+  const inFocus = () => (focused ? runs.projects.get(focused) : undefined)
   const log = (what: string, error: unknown) =>
     orca.log(`${what}: ${error instanceof Error ? error.message : String(error)}`)
 
-  // ---- following runs
-
-  async function check(project: Project): Promise<void> {
-    if (closed || project.checking) return
-    project.checking = true
-    clearTimeout(project.timer)
-
-    try {
-      const { runs } = await call(ap, project.path, ['history'])
-      // Every worktree of a repository lists the runs of all branches.
-      const own = runs.filter((one: any) => !one.branch || short(one.branch) === project.branch)
-      const latest = own.find((one: any) => !one.closed) ?? own[0]
-
-      if (latest?.runId !== project.runId) {
-        project.stream?.stop()
-        project.stream = undefined
-        project.runId = latest?.runId
-        project.summary = undefined
-        project.definitions = undefined
-        if (project.id === focused) chosen = undefined
-      }
-      if (latest && !project.stream) {
-        project.summary = await call(ap, project.path, ['status', '--run', latest.runId])
-        if (project.summary.live && !closed && projects.get(project.id) === project) watch(project)
-      }
-      project.problem = undefined
-    } catch (error) {
-      const known = error instanceof ApError ? error : new ApError('reply', String(error))
-      project.problem = { code: known.code, message: known.message }
-    }
-
-    project.checking = false
-    schedule(project)
-    void refresh()
-  }
-
-  function schedule(project: Project): void {
-    clearTimeout(project.timer)
-    if (closed || projects.get(project.id) !== project) return
-    const near = project.id === focused && holds > 0
-    project.timer = setTimeout(() => void check(project), near ? FOCUSED_MS : OTHERS_MS)
-  }
-
-  function forget(project: Project): void {
-    clearTimeout(project.timer)
-    project.stream?.stop()
-    projects.delete(project.id)
-  }
-
-  function watch(project: Project): void {
-    const id = project.runId!
-    project.stream = follow(ap, project.path, ['watch', '--run', id], (summary) => {
-      project.summary = summary
-      void refresh()
-    }, () => {
-      project.stream = undefined
-      void check(project)
-    })
-  }
-
-  /** Reads the plans of the run until every operation of the open task is known. */
-  function definitions(project: Project, operations: string[]): Promise<Definitions> {
-    const known = (project.definitions ??= {})
-    const missing = () => operations.some((one) => !known[one])
-    if (!missing()) return Promise.resolve(known)
-    return new Promise((done) => {
-      const stream = follow(ap, project.path, ['events', '--run', project.runId!], ({ event }) => {
-        Object.assign(known, event?.plan?.definitions)
-        if (missing()) return
-        stream.stop()
-        done(known)
-      }, () => done(known))
-    })
-  }
-
-  async function discover(): Promise<void> {
-    const { workspaces } = await orca.host.call('workspace.list')
-    const seen = new Set<string>()
-    for (const one of workspaces) {
-      if (one.hostId && one.hostId !== 'local') continue
-      // Orca also lists the detached worktrees in which Autopilot's own agents work.
-      if (one.kind === 'worktree' && !one.branch) continue
-      if (!existsSync(join(one.path, 'autopilot.toml'))) continue
-      seen.add(one.id)
-      const known = projects.get(one.id)
-      const info = { name: one.project ?? one.name, branch: short(one.branch), projectId: one.projectId }
-      if (known) Object.assign(known, info)
-      else projects.set(one.id, { id: one.id, path: one.path, ...info })
-      if (!known) void check(projects.get(one.id)!)
-    }
-    for (const project of [...projects.values()]) if (!seen.has(project.id)) forget(project)
-  }
-
   async function focus(context: { workspaceId?: string; branch: string; displayName: string } | null) {
-    await discover()
+    await runs.discover()
     const previous = focused
     focused = context?.workspaceId
     focusName = context?.displayName ?? ''
     focusBranch = short(context?.branch)
     if (previous === focused) return
 
-    chosen = undefined
-    const project = current()
-    if (project) await check(project)
+    // Every project opens on its current run.
+    const left = previous && runs.projects.get(previous)
+    if (left) left.picked = undefined
+    listing = false
+    const project = inFocus()
+    if (project) await runs.check(project)
     else await refresh()
   }
 
   // ---- what the panel shows
 
-  function openTask(project: Project): string | undefined {
-    if (chosen === null) return undefined
-    if (chosen && project.summary.jobs.some((job: any) => job.jobId === chosen)) return chosen
-    return project.summary.counts.requests ? undefined : activeTask(project.summary)
+  function openTask(run: Run): string | undefined {
+    const pick = chosen?.run === run.id ? chosen.task : undefined
+    if (pick === null) return undefined
+    if (pick && run.summary.jobs.some((job: any) => job.jobId === pick)) return pick
+    return activeTask(run.summary)
   }
 
-  function listen(project: Project, job: string | undefined): void {
+  function listen(project: Project, run: Run, job: string | undefined): void {
     const active = holds && job
-      ? project.summary.executors.filter((e: any) => e.jobId === job && e.executor.kind === 'agent')
+      ? run.summary.executors.filter((e: any) => e.jobId === job && e.executor.kind === 'agent')
       : []
     for (const [id, voice] of voices) {
       if (active.some((e: any) => e.attemptId === id)) continue
@@ -201,7 +89,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const voice: { node: string; stream: Stream; text?: string } = {
         node: nodeId,
         stream: follow(ap, project.path,
-          ['logs', '--run', project.runId!, '--attempt', attemptId, '--tail', '10', '--follow'],
+          ['logs', '--run', run.id, '--attempt', attemptId, '--tail', '10', '--follow'],
           (line) => {
             if (line.kind !== 'message') return
             voice.text = String(line.line).split('\n').map((one) => one.trim()).find(Boolean) ?? voice.text
@@ -213,57 +101,70 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function view(): Promise<View> {
-    const others = [...projects.values()]
-      .filter((one) => one.id !== focused && one.summary?.counts.requests && one.summary.state !== 'cancelled')
+    const others = [...runs.projects.values()]
+      .filter((one) => one.id !== focused && [...one.runs.values()].some(asks))
       .map(({ id, name }) => ({ id, name }))
-    const project = current()
-    const base = { id: project?.id, project: project?.name ?? focusName, branch: project?.branch ?? focusBranch, others }
+    const project = inFocus()
+    const run = project && shown(project)
+    const base = {
+      id: project?.id,
+      project: project?.name ?? focusName,
+      branch: project?.branch ?? focusBranch,
+      others,
+      runs: project?.runs.size ?? 0,
+      asks: [...(project?.runs.values() ?? [])]
+        .filter((one) => one !== run && asks(one) && one.summary.attention.some((a: any) => a.requestId !== answeredId))
+        .map((one) => ({ id: one.id, title: title(one.summary) }))
+    }
     if (!project) return { kind: 'none', ...base }
-    if (project.problem) return { kind: 'problem', problem: project.problem, ...base }
-    if (!project.summary) return { kind: 'empty', ...base }
+    const problem = project.problem ?? run?.problem
+    if (problem) return { kind: 'problem', problem: { code: problem.code, message: problem.message }, ...base }
 
-    const summary = project.summary
-    const id = project.runId!
-    const asked = summary.attention.find((one: any) => one.requestId && one.requestId !== answeredId)?.requestId
-    if (!asked) shown = undefined
-    else if (shown?.id !== asked) {
-      shown = { id: asked, question: question(await call(ap, project.path, ['show', asked, '--run', id]), summary) }
+    const at = listing || hasResult(run?.summary ?? {}) ? await tips(project) : new Map()
+    const rows = listing
+      ? await Promise.all([...project.runs.values()].map(async ({ row: line, summary }): Promise<Row> =>
+          row(line, summary, project.branch, summary && hasResult(summary)
+            ? await isMerged(project, project.runs.get(line.runId)!, at)
+            : undefined)))
+      : undefined
+    if (!run?.summary) return { kind: run ? 'reading' : 'empty', ...base, rows }
+    return { kind: 'run', ...base, rows, picked: run !== current(project), run: await shape(project, run, at) }
+  }
+
+  async function shape(project: Project, run: Run, at: Map<string, string>) {
+    const { summary } = run
+    const open = summary.attention.find((one: any) => one.requestId && one.requestId !== answeredId)?.requestId
+    if (!open || run.row.closed) asked = undefined
+    else if (asked?.id !== open) {
+      asked = { id: open, question: question(await call(ap, project.path, ['show', open, '--run', run.id]), summary) }
     }
 
-    const job = openTask(project)
-    listen(project, job)
-    if (job && (details?.job !== `${id}/${job}` || details.cursor !== summary.cursor)) {
+    const job = openTask(run)
+    listen(project, run, job)
+    if (job && (details?.job !== `${run.id}/${job}` || details.cursor !== summary.cursor)) {
       details = {
-        job: `${id}/${job}`,
+        job: `${run.id}/${job}`,
         cursor: summary.cursor,
-        data: await call(ap, project.path, ['inspect', job, '--run', id])
+        // Without its steps the run is still worth showing.
+        data: await call(ap, project.path, ['inspect', job, '--run', run.id]).catch((error) => {
+          log('steps', error)
+          return { nodes: {} }
+        })
       }
     }
-    const plan = job && details
-      ? await definitions(project, Object.values<any>(details.data.nodes).map((node) => node.operation))
-      : {}
+    const nodes = job && details ? Object.values<any>(details.data.nodes) : []
+    const plan = await runs.definitions(project, run, nodes.map((node) => node.operation))
     const said = new Map([...voices.values()].filter((v) => v.text).map((v) => [v.node, v.text!]))
 
-    const sha = summary.gitResult?.resultSha
-    if (summary.state === 'succeeded' && sha) {
-      const head = await git(project.path, 'rev-parse', 'HEAD')
-      if (merged?.key !== `${sha}/${head}`) {
-        merged = { key: `${sha}/${head}`, value: await contains(project.path, sha, head) }
-      }
-    } else merged = undefined
-
-    const folder = merged?.value ? await resultFolder(project, summary) : undefined
-
-    return {
-      kind: 'run',
-      ...base,
-      run: run(summary, {
-        question: shown?.question,
-        merged: merged?.value,
-        folder: folder && ((await spent(project, folder)) ? 'clean' : 'changed'),
-        open: job && details ? { task: job, steps: steps(job, details.data, summary, plan, said) } : undefined
-      })
-    }
+    const merged = hasResult(summary) && (await isMerged(project, run, at))
+    const extra = merged ? await folder(orca, project, run) : undefined
+    return runView(summary, {
+      question: asked?.question,
+      merged,
+      folder: extra && ((await spent(project, extra)) ? 'clean' : 'changed'),
+      obstacle: hasResult(summary) && !merged ? await obstacle(project, run, at) : undefined,
+      open: job && details ? { task: job, steps: steps(job, details.data, summary, plan, said) } : undefined
+    })
   }
 
   // One refresh at a time. A change that arrives meanwhile asks for one more.
@@ -295,20 +196,25 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function bar(): void {
-    const all = [...projects.values()].filter((one) => one.summary)
-    const waiting = all.find((one) => one.summary.counts.requests && one.summary.state !== 'cancelled')
-    const failed = all.find((one) => one.summary.state === 'attention')
-    const own = current()?.summary ? current()! : undefined
-    const working = own && own.summary.state !== 'cancelled' ? own : all.find((one) => one.summary.live)
+    const all = [...runs.projects.values()].flatMap((project) =>
+      [...project.runs.values()].filter((run) => run.summary && !run.row.closed).map((run) => ({ project, run })))
+    const waiting = all.find((one) => asks(one.run))
+    const failed = all.find((one) => one.run.summary.state === 'attention')
+    const project = inFocus()
+    const own = project && current(project)
+    const working = own?.summary && own.summary.state !== 'cancelled'
+      ? { project: project!, run: own }
+      : all.find((one) => one.run.summary.live)
     const one = waiting ?? failed ?? working
-    const ready = one?.summary.jobs.filter((job: any) => job.progress.kind === 'completed').length
-    const total = one?.summary.jobs.length
+    const now = one && runView(one.run.summary, {})
 
-    void orca.host.call('statusBar.update', !one ? { id: 'run', visible: false } : {
+    void orca.host.call('statusBar.update', !now ? { id: 'run', visible: false } : {
       id: 'run',
       visible: true,
       tone: waiting ? 'warning' : failed ? 'danger' : 'neutral',
-      text: `${one.name} · ${waiting ? words.bar.asks : failed ? words.bar.stopped : words.bar.of(ready, total)}`.slice(0, 64)
+      text: `${one.project.name} · ${
+        waiting ? words.bar.asks : failed ? words.bar.stopped : words.bar.of(now.ready, now.total)
+      }`.slice(0, 64)
     }).catch((error) => log('status bar', error))
   }
 
@@ -316,32 +222,35 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const done: Reply = { ok: true }
   const refuse = (code: string, message: string): Failure => ({ ok: false, code, message })
+  const moved = () => refuse('moved', 'The run on screen is no longer the shown one')
   const failure = (error: unknown): Failure =>
     refuse(String((error as { code?: unknown }).code ?? 'failed'), error instanceof Error ? error.message : String(error))
 
-  function aimed({ project: id, run: runId }: Target): Project | undefined {
-    const project = projects.get(id)
-    return project?.runId === runId ? project : undefined
+  /** The project a command is meant for, unless its panel has shown another run since. */
+  function aimed({ project: id, run }: Target): Project | undefined {
+    const project = runs.projects.get(id)
+    return project && shown(project)?.id === run ? project : undefined
   }
 
-  async function act(target: Target, work: (project: Project, summary: any) => Promise<void>): Promise<Reply> {
+  async function act(target: Target, work: (project: Project, run: Run) => Promise<void>): Promise<Reply> {
     const project = aimed(target)
-    if (!project?.summary) return refuse('moved', 'The run on screen is no longer the current one')
+    const run = project && shown(project)
+    if (!run?.summary) return moved()
     try {
-      await work(project, project.summary)
-      void check(project)
+      await work(project!, run)
+      void runs.check(project!)
       return done
     } catch (error) {
       // The panel shows a refusal to the person. The log is for what nobody expected.
       if (!(error instanceof ApError)) log('command', error)
-      void check(project)
+      void runs.check(project!)
       return failure(error)
     }
   }
 
   // The driver lives in an Orca terminal, so neither a plugin reload nor the panel can end it.
-  async function drive(project: Project, args: string[]): Promise<void> {
-    drivers.set(project.runId!, await terminal(project, args))
+  async function drive(project: Project, run: Run, args: string[]): Promise<void> {
+    drivers.set(run.id, await terminal(project, args))
   }
 
   async function terminal(project: Project, args: string[]): Promise<string> {
@@ -351,39 +260,39 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   // A working driver already shows the graph. Otherwise ap watch opens it, one terminal per run.
-  async function screen(project: Project): Promise<void> {
+  async function screen(project: Project, run: Run): Promise<void> {
     const { terminals } = await orca.host.call('terminal.list', { workspaceId: project.id })
     const open = (id: string | undefined) => terminals.some((one) => one.id === id)
-    const driver = drivers.get(project.runId!)
-    if (project.summary.live && open(driver)) {
+    const driver = drivers.get(run.id)
+    if (run.summary.live && open(driver)) {
       await orca.host.call('terminal.focus', { terminalId: driver! })
       return
     }
 
-    const old = screens.get(project.runId!)
+    const old = screens.get(run.id)
     if (open(old)) await orca.host.call('terminal.close', { terminalId: old! })
-    const id = await terminal(project, ['watch', '--run', project.runId!])
-    screens.set(project.runId!, id)
+    const id = await terminal(project, ['watch', '--run', run.id])
+    screens.set(run.id, id)
     await orca.host.call('terminal.focus', { terminalId: id })
   }
 
-  async function answered(project: Project, reply: any): Promise<void> {
+  async function answer(project: Project, run: Run, args: string[], input?: string): Promise<void> {
+    const reply = await call(ap, project.path, ['answer', ...args], input)
     answeredId = reply.requestId
-    shown = undefined
-    if (reply.needsResume && !reply.remainingRequests) {
-      await drive(project, ['resume', '--run', project.runId!])
-    }
+    asked = undefined
+    if (reply.needsResume && !reply.remainingRequests) await drive(project, run, ['resume', '--run', run.id])
   }
 
   orca.panels.handle('view.get', async ({ locale }) => {
     words = speak(locale)
+    listing = false
     bar()
     return plain(await view())
   })
   orca.panels.handle('panel.hold', async (_input, { signal }) => {
     if (++holds === 1) {
-      const project = current()
-      if (project) void check(project)
+      const project = inFocus()
+      if (project) void runs.check(project)
       void refresh()
     }
     await new Promise<void>((end) => {
@@ -402,40 +311,57 @@ export default function activate(orca: OrcaWorkerApi): void {
     }, HOLD_GAP_MS)
     return null
   })
+
+  orca.panels.handle('runs.list', async ({ open, ...target }) => {
+    const project = inFocus()
+    if (!project || project.id !== target.project) return moved()
+    listing = open
+    await refresh()
+    // Old runs arrive one by one, the list is on screen meanwhile.
+    if (open) void runs.read(project).then(() => refresh())
+    return done
+  })
+  orca.panels.handle('runs.pick', async ({ project: id, run }) => {
+    const project = inFocus()
+    if (!project || project.id !== id || (run && !project.runs.has(run))) return moved()
+    project.picked = run && run !== current(project)?.id ? run : undefined
+    listing = false
+    await runs.read(project)
+    await refresh()
+    return done
+  })
   orca.panels.handle('task.open', async ({ id, ...target }) => {
-    if (aimed(target) !== current()) return refuse('moved', 'The run on screen is no longer the current one')
-    chosen = id
+    const project = aimed(target)
+    if (!project || project !== inFocus()) return moved()
+    chosen = { run: target.run!, task: id }
     await refresh()
     return done
   })
 
   orca.panels.handle('run.answer', ({ question: id, text, ...target }) =>
-    act(target, async (project) => answered(project,
-      await call(ap, project.path, ['answer', id, '--run', project.runId!, '--file', '-'], text))))
+    act(target, (project, run) => answer(project, run, [id, '--run', run.id, '--file', '-'], text)))
   orca.panels.handle('run.decide', ({ question: id, approve, ...target }) =>
-    act(target, async (project) => answered(project,
-      await call(ap, project.path, ['answer', id, '--run', project.runId!, approve ? '--approve' : '--reject']))))
+    act(target, (project, run) => answer(project, run, [id, '--run', run.id, approve ? '--approve' : '--reject'])))
   orca.panels.handle('run.pause', (target) =>
-    act(target, async (project) => void (await call(ap, project.path, ['pause', '--run', project.runId!]))))
+    act(target, async (project, run) => void (await call(ap, project.path, ['pause', '--run', run.id]))))
   orca.panels.handle('run.continue', (target) =>
-    act(target, async (project, summary) => {
-      if (summary.live) await call(ap, project.path, ['resume', '--run', project.runId!])
-      else await drive(project, ['resume', '--run', project.runId!])
+    act(target, async (project, run) => {
+      if (run.summary.live) await call(ap, project.path, ['resume', '--run', run.id])
+      else await drive(project, run, ['resume', '--run', run.id])
     }))
-  orca.panels.handle('run.start', (target) => act(target, (project) => drive(project, ['run'])))
+  orca.panels.handle('run.start', (target) => act(target, (project, run) => drive(project, run, ['run'])))
   orca.panels.handle('run.screen', (target) => act(target, screen))
 
   orca.panels.handle('run.discuss', (target) =>
-    act(target, async (project, summary) => {
+    act(target, async (project, run) => {
       const command = quoted(ap)
-      const id = project.runId!
-      const step = summary.attention[0]?.nodeId
+      const step = run.row.closed ? undefined : run.summary.attention[0]?.nodeId
       const read = [
-        shown && `${command} show ${quoted(shown.id)} --run ${id}`,
-        step && `${command} inspect ${quoted(step)} --run ${id}`,
-        `${command} status --run ${id}`
+        asked && `${command} show ${quoted(asked.id)} --run ${run.id}`,
+        step && `${command} inspect ${quoted(step)} --run ${run.id}`,
+        `${command} status --run ${run.id}`
       ].filter(Boolean).map((line) => `- ${line}`).join('\n')
-      const task = shown ? words.helpAnswer(shown.question.text) : words.helpFailure
+      const task = asked ? words.helpAnswer(asked.question.text) : run.row.closed ? words.helpPast : words.helpFailure
       await orca.host.call('agent.launch', {
         workspaceId: project.id,
         agent: String((await orca.settings.get('agent')) ?? 'claude'),
@@ -443,77 +369,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }))
 
-  // ---- the workspace of a result
-
-  // The result gets a workspace of its own, on a branch that starts at the source branch. There Orca's
-  // Source Control lists the whole result as committed on the branch.
-  async function openResult(project: Project, summary: any): Promise<string> {
-    if (!project.projectId) throw new ApError('no_project', 'Orca does not know the project of this folder')
-    const known = await resultFolder(project, summary)
-    if (known) return known.id
-
-    const { resultSha, sourceBranch } = summary.gitResult
-    const { workspaceId } = await orca.host.call('workspace.create', {
-      projectId: project.projectId,
-      name: resultName(summary),
-      baseBranch: short(sourceBranch),
-      setup: 'skip'
-    })
-    const { workspaces } = await orca.host.call('workspace.list')
-    const created = workspaces.find((one) => one.id === workspaceId)
-    if (!created) throw new ApError('no_workspace', 'Orca did not list the new workspace')
-    await git(created.path, 'merge', '--ff-only', resultSha)
-    return workspaceId
-  }
-
-  // Orca may put a prefix before a branch name and a number after it, so the content decides too.
-  async function resultFolder(project: Project, summary: any): Promise<{ id: string; path: string } | undefined> {
-    const name = resultName(summary)
-    const { workspaces } = await orca.host.call('workspace.list')
-    for (const one of workspaces) {
-      if (one.projectId !== project.projectId || one.id === project.id) continue
-      if (!short(one.branch).split('/').pop()!.startsWith(name)) continue
-      if (await contains(one.path, summary.gitResult.resultSha, 'HEAD')) return one
-    }
-    return undefined
-  }
-
-  /** Whether everything in the workspace is already in the project: no edits and no commits of its own. */
-  async function spent(project: Project, folder: { path: string }): Promise<boolean> {
-    if (await git(folder.path, 'status', '--porcelain')) return false
-    return contains(project.path, await git(folder.path, 'rev-parse', 'HEAD'), 'HEAD')
-  }
-
   orca.panels.handle('result.review', (target) =>
-    act(target, async (project, summary) => {
-      const workspaceId = await openResult(project, summary)
+    act(target, async (project, run) => {
+      const workspaceId = await openFolder(orca, project, run)
       await orca.host.call('workspace.open', { workspaceId })
       await orca.host.call('commands.run', { action: 'sidebar.sourceControl.toggle' })
     }))
-
-  orca.panels.handle('result.merge', (target) =>
-    act(target, async (project, summary) => {
-      const { resultSha, sourceBranch, complete } = summary.gitResult
-      if (!complete) throw new ApError('partial', 'The result is not complete')
-      if ((await git(project.path, 'symbolic-ref', 'HEAD')) !== sourceBranch) {
-        throw new ApError('branch', short(sourceBranch))
-      }
-      if (await git(project.path, 'status', '--porcelain')) throw new ApError('dirty', project.path)
-      await git(project.path, 'merge', '--ff-only', resultSha)
-    }))
-
-  // Orca itself refuses to delete a folder with uncommitted files and keeps a branch that is not merged.
-  orca.panels.handle('result.tidy', (target) =>
-    act(target, async (project, summary) => {
-      const folder = await resultFolder(project, summary)
-      if (!folder) return
-      if (!(await spent(project, folder))) throw new ApError('changed', folder.path)
-      await exec(cli(), ['worktree', 'rm', '--worktree', folder.id, '--delete-branch', '--json'])
-    }))
+  orca.panels.handle('result.merge', (target) => act(target, merge))
+  orca.panels.handle('result.tidy', (target) => act(target, (project, run) => tidy(orca, project, run)))
 
   orca.panels.handle('queue.items', async (target) => {
     const project = aimed(target)
-    if (!project) return refuse('moved', 'The run on screen is no longer the current one')
+    if (!project) return moved()
     try {
       const { items } = await call(ap, project.path, ['available'])
       const free: Item[] = items.filter((one: any) => !one.jobId).map((one: any) => ({
@@ -531,7 +398,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const add = (keys: string[], ...flags: string[]) => ['add', '--with-deps', ...flags, '--', ...keys]
   orca.panels.handle('queue.preview', async ({ keys, ...target }) => {
     const project = aimed(target)
-    if (!project) return refuse('moved', 'The run on screen is no longer the current one')
+    if (!project) return moved()
     try {
       const { plan, change } = await call(ap, project.path, add(keys, '--dry-run'))
       const known = new Set(change.before.jobs.map((job: any) => job.jobId))
@@ -543,10 +410,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   orca.panels.handle('queue.add', async ({ keys, ...target }) => {
     const project = aimed(target)
-    if (!project) return refuse('moved', 'The run on screen is no longer the current one')
+    if (!project) return moved()
     try {
       await call(ap, project.path, add(keys))
-      await check(project)
+      await runs.check(project)
       return done
     } catch (error) {
       return failure(error)
@@ -571,7 +438,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function start(): Promise<void> {
     ap = resolve(String((await orca.settings.get('command')) ?? ''))
-    for (const project of [...projects.values()]) forget(project)
+    runs.command = ap
+    runs.clear()
     focused = undefined
     await focus(await orca.host.call('workspace.readContext'))
   }
@@ -580,7 +448,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   stopAll = () => {
     closed = true
     settings.dispose()
-    for (const project of [...projects.values()]) forget(project)
+    runs.stop()
     for (const voice of voices.values()) voice.stream.stop()
   }
 }

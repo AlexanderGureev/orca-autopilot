@@ -1,9 +1,9 @@
 // Draws the view the worker sends. Autopilot decides what is possible; the panel only offers it.
-import type { Item, Mark, Run, StepRow, View } from './protocol.ts'
+import type { Item, Mark, Row, Run, StepRow, View } from './protocol.ts'
 import { logo } from './logo.ts'
 import { clock, speak } from './text.ts'
 
-type Mode = { name: 'run' } | { name: 'add'; items?: Item[]; picked: Set<string>; added?: string[] }
+type Mode = { name: 'run' } | { name: 'runs' } | { name: 'add'; items?: Item[]; picked: Set<string>; added?: string[] }
 
 const words = speak(orca.locale)
 
@@ -20,8 +20,12 @@ const esc = (text: unknown) =>
 
 const glyphs = {
   pause: '<rect x="3" y="2" width="3" height="10" rx="1"/><rect x="8" y="2" width="3" height="10" rx="1"/>',
-  resume: '<path d="M4 2.2v9.6L11.5 7z"/>'
+  resume: '<path d="M4 2.2v9.6L11.5 7z"/>',
+  runs: '<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="5.3"/><path d="M7 4v3.2l2.1 1.3"/></g>',
+  back: '<path d="M8.8 3 4.8 7l4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
 }
+const icon = (act: string, glyph: keyof typeof glyphs, label: string) =>
+  `<button type="button" class="icon" data-act="${act}" aria-label="${label}" title="${label}"${pending ? ' disabled' : ''}><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">${glyphs[glyph]}</svg></button>`
 const shapes: Record<Mark, string> = {
   done: '<path d="m2.5 7.5 3 3 6-7" stroke="var(--good)"/>',
   run: '<circle cx="7" cy="7" r="5" stroke="var(--line)"/><path class="turn" d="M7 2a5 5 0 0 1 5 5" stroke="var(--signal)"/>',
@@ -43,27 +47,44 @@ const changes = ({ files, added, removed }: { files: number; added: number; remo
 // ---- parts of the screen
 
 function head(): string {
-  if (!view || view.kind === 'none') return ''
+  if (!view || (view.kind === 'none' && !view.runs)) return ''
+  if (mode.name === 'runs') {
+    return `<div class="title">${icon('runs-close', 'back', words.back)}<h1>${words.runs}</h1><span class="branch">${esc(view.project)}</span></div>`
+  }
+
   const run = view.run
   const control = run?.phase === 'running' ? 'pause' : run?.phase === 'paused' ? 'resume' : undefined
-  const title = `<div class="title">${logo}<h1>${esc(view.project)}</h1><span class="branch">${esc(view.branch)}</span>${
-    control ? `<button type="button" class="icon" data-act="${control}" aria-label="${words[control]}" title="${words[control]}"${pending ? ' disabled' : ''}><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">${glyphs[control]}</svg></button>` : ''
-  }</div>`
+  const at = run?.finishedAt ?? run?.since
+  const label = view.picked && at ? words.runOf(words.when(at, orca.locale)) : view.branch
+  const back = view.picked
+    ? `<div class="back"><button type="button" data-act="runs">${words.toRuns}</button><button type="button" data-act="current">${words.toCurrent}</button></div>`
+    : ''
+  const title = `${back}<div class="title">${logo}<h1>${esc(view.project)}</h1><span class="branch">${esc(label)}</span>${
+    view.runs && mode.name === 'run' && !view.picked ? icon('runs', 'runs', words.runs) : ''}${control ? icon(control, control, words[control]) : ''}</div>`
   if (!run || mode.name === 'add') return title
 
-  const ready = run.tasks.filter((task) => task.mark === 'done').length
-  const state = words.phase[run.phase]
+  const parts = run.direct
+    ? run.open?.steps.map((step) => step.mark) ?? Array.from({ length: run.total }, (_, i) => (i < run.ready ? 'done' : 'wait'))
+    : run.tasks.map((task) => task.mark)
+  const ready = run.phase === 'done' ? (run.direct ? words.finished : words.allDone)
+    : (run.direct ? words.steps : words.done)(run.ready, run.total)
+  const ticking = run.phase === 'running' && run.since
+  const spent = ticking ? words.span(Date.now() - run.since!) : run.durationMs ? words.span(run.durationMs) : ''
   return `${title}
-    <div class="segments${run.tasks.length > 24 ? ' many' : ''}" aria-hidden="true">${run.tasks.map((task) => `<i class="${task.mark}"></i>`).join('')}</div>
-    <div class="totals"><span>${run.phase === 'done' ? words.allDone : words.done(ready, run.tasks.length)}</span><span ${
-      run.phase === 'running' && run.since ? `data-total="${run.since}"` : ''
-    }>${state || (run.phase === 'running' && run.since ? words.span(Date.now() - run.since) : run.durationMs ? words.span(run.durationMs) : '')}</span></div>`
+    <div class="segments${parts.length > 24 ? ' many' : ''}" aria-hidden="true">${parts.map((part) => `<i class="${part}"></i>`).join('')}</div>
+    <div class="totals"><span>${ready}</span><span${ticking ? ` data-total="${run.since}"` : ''}>${words.phase[run.phase] || spent}</span></div>`
 }
 
-function card(): string {
-  const run = view?.run
-  if (!run || mode.name === 'add') return ''
+// A question in another open run must not go unnoticed behind the one on screen.
+const alerts = () => (view?.asks ?? []).map((one) =>
+  `<button type="button" class="task alert" data-run="${esc(one.id)}">${mark('ask')}<span class="name">${esc(one.title || words.queue)}</span><span class="state hot">${words.asks}</span></button>`).join('')
 
+function card(): string {
+  return mode.name === 'run' ? alerts() + about(view?.run) : ''
+}
+
+function about(run: Run | undefined): string {
+  if (!run) return ''
   if (run.question) {
     const ask = run.question
     const more = run.moreQuestions ? `<p class="quiet">${words.more(run.moreQuestions)}</p>` : ''
@@ -84,12 +105,14 @@ function card(): string {
   if (run.phase === 'queued') return `<div class="go">${button('start', words.start, true)}</div>`
   if (run.phase === 'stopped') return `<div class="go">${button('resume', words.resume, true)}</div>`
   if (run.result) {
-    const { branch, complete, merged, folder } = run.result
+    const { branch, complete, merged, folder, obstacle } = run.result
     const tidy = folder === 'clean' ? `<div class="actions">${button('tidy', words.tidy)}</div>`
       : folder === 'changed' ? `<p class="quiet">${words.errors.changed}</p>` : ''
     const actions = confirming
       ? `<p class="quiet">${esc(words.confirmMerge(branch))}</p><div class="actions">${button('merge-now', words.yesMerge, true)}${button('merge-no', words.cancel)}</div>`
-      : merged ? tidy : `<div class="actions">${button('review', words.review, true)}${complete ? button('merge', words.merge(branch)) : ''}</div>`
+      : merged ? tidy : `<div class="actions">${button('review', words.review, true)}${obstacle ? '' : button('merge', words.merge(branch))}</div>${
+        obstacle === 'branch' || obstacle === 'diverged'
+          ? `<p class="quiet">${esc(obstacle === 'branch' ? words.otherBranch(branch) : words.errors.diverged)}</p>` : ''}`
     return `<section class="card"><h2>${esc(merged ? words.merged(branch) : complete ? words.checked : words.partial)}</h2>
       <p>${changes(run.result)}</p>${actions}</section>`
   }
@@ -110,9 +133,23 @@ function taskRows(run: Run): string {
     const open = run.open?.task === task.id
     const hot = task.mark === 'ask' || task.mark === 'fail'
     const state = task.mark === 'ask' ? words.asks : task.mark === 'fail' ? words.failed : task.after.length ? words.after(task.after) : ''
-    return `<button type="button" class="task" data-task="${esc(task.id)}" aria-expanded="${open}">${mark(task.mark)}<span class="key">${esc(task.key)}</span><span class="name">${esc(task.name)}</span><span class="state${hot ? ' hot' : ''}">${esc(state)}</span></button>${
+    return `<button type="button" class="task" data-task="${esc(task.id)}" aria-expanded="${open}">${mark(task.mark)}${task.key && `<span class="key">${esc(task.key)}</span>`}<span class="name">${esc(task.name)}</span><span class="state${hot ? ' hot' : ''}">${esc(state)}</span></button>${
       open && run.open!.steps.length ? stepRows(run.open!.steps) : ''}`
   }).join('')
+}
+
+function runRows(rows: Row[]): string {
+  const line = (row: Row) => {
+    const hot = row.mark === 'ask' || row.merged === false
+    const state = row.open
+      ? row.mark === 'ask' ? words.asks : row.phase === 'running' ? words.bar.of(row.ready!, row.total!) : row.phase ? words.phase[row.phase] : ''
+      : row.phase === 'cancelled' ? words.phase.cancelled : row.merged === undefined ? '' : row.merged ? words.inMain : words.notInMain
+    return `<button type="button" class="task" data-run="${esc(row.id)}"${row.id === view!.run?.id ? ' aria-current="true"' : ''}>${mark(row.mark)}<span class="name">${esc(row.title || words.queue)}${
+      row.branch ? `<small>${esc(row.branch)}</small>` : ''}</span><span class="state${hot ? ' hot' : ''}">${state}</span>${
+      row.open ? '' : `<span class="at">${row.at ? words.when(row.at, orca.locale) : ''}</span>`}</button>`
+  }
+  const group = (label: string, some: Row[]) => (some.length ? `<p class="group">${label}</p>${some.map(line).join('')}` : '')
+  return group(words.now, rows.filter((row) => row.open)) + group(words.earlier, rows.filter((row) => !row.open))
 }
 
 function picker(state: Extract<Mode, { name: 'add' }>): string {
@@ -133,12 +170,14 @@ function list(): string {
     ? `<p class="group">${words.waiting}</p>${view.others.map((one) => `<button type="button" class="task" data-project="${esc(one.id)}">${mark('ask')}<span class="name">${esc(one.name)}</span></button>`).join('')}`
     : ''
   if (mode.name === 'add') return picker(mode)
+  if (mode.name === 'runs') return view.rows ? runRows(view.rows) : blank([words.loading, ''])
   if (view.kind === 'problem') {
     const { code, message } = view.problem!
     const known = { missing: words.missing, outdated: words.outdated, tooNew: words.tooNew }[code]
     return blank(known ?? [words.broken, message]) + others
   }
   if (view.kind === 'none') return blank(words.noProject) + others
+  if (view.kind === 'reading') return blank([words.loading, '']) + others
   if (!view.run) return blank(words.empty, button('add', words.add, true)) + others
   return taskRows(view.run) + others
 }
@@ -149,8 +188,8 @@ function foot(): string {
       ? button('add-now', words.confirmAdd, true) + button('add-again', words.cancel)
       : button('add-next', words.next, true, !mode.picked.size) + button('back', words.back)
   }
-  if (!view?.run) return ''
-  return button('screen', words.screen) + button('add', words.add)
+  if (!view?.run || mode.name === 'runs') return ''
+  return button('screen', words.screen) + (!view.picked ? button('add', words.add) : /^(done|cancelled)$/.test(view.run.phase) ? button('discuss', words.discuss) : '')
 }
 
 // ---- drawing
@@ -274,6 +313,14 @@ async function press(name: string): Promise<void> {
       await ask(name, () => request('result.merge', shown()))
       confirming = false
       return draw()
+    case 'runs':
+    case 'runs-close': {
+      const open = name === 'runs'
+      mode = { name: open ? 'runs' : 'run' }
+      draw()
+      return void (await request('runs.list', { ...shown(), open }))
+    }
+    case 'current': return pick(null)
     case 'add': {
       const state: Mode = { name: 'add', picked: new Set() }
       mode = state
@@ -306,12 +353,19 @@ async function press(name: string): Promise<void> {
   }
 }
 
+async function pick(run: string | null): Promise<void> {
+  await ask('pick', () => request('runs.pick', { project: view!.id!, run }))
+  mode = { name: 'run' }
+  draw()
+}
+
 document.addEventListener('click', (event) => {
   const target = (event.target as Element).closest<HTMLElement>('button')
   if (!target) return
-  const { act, task, project } = target.dataset
+  const { act, task, project, run } = target.dataset
   if (act) void press(act)
   if (task) void request('task.open', { ...shown(), id: view?.run?.open?.task === task ? null : task })
+  if (run) void pick(run)
   if (project) void request('project.open', { id: project })
 })
 document.addEventListener('input', (event) => {

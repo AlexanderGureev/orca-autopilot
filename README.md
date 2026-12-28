@@ -7,6 +7,7 @@ A sidebar panel for [Autopilot](https://github.com/AlexanderGureev/autopilot): t
 - See which tasks run, who works on them and what they wait for.
 - Answer a question or approve a version without leaving your tab, or discuss it with an agent first.
 - Open the result as a separate workspace, merge it after a confirmation and delete that workspace. One with edits of yours stays.
+- Look through the earlier runs of the project and find results that are not merged yet.
 - The status bar shows when any of your projects needs an answer.
 
 The graph and the sessions open in `ap watch`.
@@ -33,7 +34,7 @@ The plugin reads `ap … --json` and runs `ap` commands. It keeps no run state a
     orca plugin types .
     npm run types
     orca plugin test .
-    for route in queue question return accept approval failure missing; do node dev/tour.mts $route & done; wait
+    for route in queue question return accept approval history failure missing; do node dev/tour.mts $route & done; wait
 
 `dev/tour.mts` walks the real worker and panel through the demo queue in a headless Chromium and saves pictures to `dev/shots/`. `CHROME` sets the browser and `LOCALE=ru` checks the Russian text.
 

@@ -1,5 +1,5 @@
 // Turns Autopilot's JSON into what the panel shows. No processes and no clock here.
-import type { Mark, Question, Result, Run, StepRow, Task } from './protocol.ts'
+import type { Mark, Question, Result, Row, Run, StepRow, Task } from './protocol.ts'
 
 const MARKS: Record<string, Mark> = {
   completed: 'done',
@@ -14,21 +14,41 @@ function number(value: unknown): number | undefined {
 }
 
 export function taskTitle(job: any): { key: string; name: string } {
-  const key: string = job.spec ?? job.source?.key ?? job.jobId
+  // A direct workflow is one job that comes from no source.
+  const key: string = job.spec ?? job.source?.key ?? (/^J\d+$/.test(job.jobId) ? job.jobId : '')
   const file = String(job.path ?? job.source?.document?.path ?? '').split('/').pop() ?? ''
   const stem = file.replace(/\.[^.]+$/, '')
   const name = stem.startsWith(key) ? stem.slice(key.length).replace(/^-/, '') : stem
   return { key, name: name || job.workflow }
 }
 
-/** The name of the workspace and branch for a result: result-010-014. */
-export function resultName(summary: any): string {
+/** The first and the last task of a run, by number where they have one. */
+function ends(summary: any): string[] {
   const keys = summary.jobs.map((job: any) => {
-    const { key } = taskTitle(job)
-    return /^\d+/.exec(key)?.[0] ?? key.replace(/[^\w-]+/g, '-')
+    const { key, name } = taskTitle(job)
+    return /^\d+/.exec(key)?.[0] ?? (key || name)
   })
   const sorted = [...new Set<string>(keys)].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
-  return ['result', ...new Set([sorted[0], sorted.at(-1)])].join('-')
+  return [...new Set([sorted[0]!, sorted.at(-1)!])]
+}
+
+/** The name of the workspace and branch for a result: result-010-014. */
+export const resultName = (summary: any): string =>
+  ['result', ...ends(summary)].map((part) => part.replace(/[^\w-]+/g, '-')).join('-')
+
+export function title(summary: any): string {
+  if (!summary.jobs.length) return ''
+  if (summary.jobs.length > 1) return ends(summary).join('–')
+  return Object.values(taskTitle(summary.jobs[0])).filter(Boolean).join(' ')
+}
+
+/** Tasks of a queue, or steps of a direct workflow. */
+function progress(summary: any): { direct: boolean; ready: number; total: number } {
+  const direct = !summary.queueWorkspace
+  const { steps } = summary.counts
+  return direct
+    ? { direct, ready: steps.succeeded + steps.skipped, total: steps.total }
+    : { direct, ready: tasks(summary).filter((task) => task.mark === 'done').length, total: summary.jobs.length }
 }
 
 export function tasks(summary: any): Task[] {
@@ -47,9 +67,10 @@ export function tasks(summary: any): Task[] {
   })
 }
 
-/** The first task that works now. The panel opens it until the person picks another. */
+/** The task the panel opens until the person picks another: the only one, or the first that works now. */
 export function activeTask(summary: any): string | undefined {
-  return tasks(summary).find((task) => task.mark === 'run')?.id
+  if (summary.jobs.length === 1) return summary.jobs[0].jobId
+  return summary.counts.requests ? undefined : tasks(summary).find((task) => task.mark === 'run')?.id
 }
 
 function stepMark(node: any): Mark {
@@ -80,8 +101,10 @@ export function steps(
 ): StepRow[] {
   const nodes: Record<string, any> = details.nodes
   const kind = (id: string) => definitions[nodes[id].operation]?.kind ?? nodes[id].executor.kind
+  // Steps of a queue job start with its ID, steps of a direct workflow do not.
+  const prefix = Object.keys(nodes).some((id) => id.startsWith(`${job}/`)) ? `${job}/` : ''
   const leaf = Object.keys(nodes).filter(
-    (id) => id.startsWith(`${job}/`) && !id.slice(job.length + 1).startsWith('@') && kind(id) !== 'workflow'
+    (id) => id.startsWith(prefix) && !/^@|^$/.test(id.slice(prefix.length)) && id !== job && kind(id) !== 'workflow'
   )
   const own = leaf.filter((id) => OWN.has(kind(id)))
   const service = leaf.filter((id) => !own.includes(id))
@@ -111,7 +134,7 @@ export function steps(
 
   const rows: StepRow[] = own.map((id) => ({
     id,
-    name: id.slice(job.length + 1),
+    name: id.slice(prefix.length),
     who: definitions[nodes[id].operation]?.executor ?? '',
     mark: stepMark(nodes[id]),
     lane: Math.min(own.filter((other) => level(other) === level(id)).indexOf(id), 3),
@@ -161,11 +184,10 @@ function approval(shown: any): Pick<Question, 'text' | 'candidate' | 'details'> 
 
 export function question(shown: any, summary: any): Question {
   const job = summary.jobs.find((one: any) => one.jobId === shown.jobId)
-  const title = job && taskTitle(job)
   return {
     id: shown.requestId,
     jobId: shown.jobId,
-    task: title ? `${title.key} ${title.name}` : shown.nodeId,
+    task: job ? Object.values(taskTitle(job)).filter(Boolean).join(' ') : shown.nodeId,
     kind: shown.kind,
     ...(shown.kind === 'approval' ? approval(shown) : { text: shown.message })
   }
@@ -182,9 +204,38 @@ function phase(summary: any): Run['phase'] {
   }
 }
 
+export const hasResult = (summary: any): boolean =>
+  summary.state === 'succeeded' && !!summary.gitResult?.resultSha && summary.gitResult.resultSha !== summary.gitResult.baseSha
+
+const STATES: Record<string, Mark> = { succeeded: 'done', cancelled: 'cancel', running: 'run' }
+
+/** A line of the list. Until the summary is read, it says only what ap history knows. */
+export function row(line: any, summary: any, branch: string, merged: boolean | undefined): Row {
+  const from = String(line.branch ?? '').replace('refs/heads/', '')
+  const base = {
+    id: line.runId,
+    open: !line.closed,
+    branch: from && from !== branch ? from : undefined
+  }
+  if (!summary) return { ...base, title: line.workflow ?? '', mark: STATES[line.state] ?? 'wait' }
+
+  const now = phase(summary)
+  const { ready, total } = progress(summary)
+  return {
+    ...base,
+    title: title(summary),
+    phase: now,
+    mark: summary.counts.requests && !line.closed ? 'ask' : summary.state === 'attention' ? 'fail' : STATES[summary.state] ?? 'wait',
+    ready,
+    total,
+    at: number(summary.finishedAt) ?? number(summary.startedAt),
+    merged
+  }
+}
+
 export function run(
   summary: any,
-  extra: { open?: Run['open']; question?: Question; merged?: boolean; folder?: Result['folder'] }
+  extra: { open?: Run['open']; question?: Question } & Partial<Pick<Result, 'merged' | 'folder' | 'obstacle'>>
 ): Run {
   const failed = summary.attention.find((one: any) => one.kind === 'failed')
   const job = failed && summary.jobs.find((one: any) => one.jobId === failed.jobId)
@@ -193,27 +244,31 @@ export function run(
 
   return {
     id: summary.runId,
+    title: title(summary),
+    ...progress(summary),
     phase: now,
     live: summary.live,
     since: number(summary.startedAt),
+    finishedAt: number(summary.finishedAt),
     durationMs: number(summary.durationMs),
     tasks: tasks(summary),
     open: extra.open,
     question: extra.question,
     moreQuestions: Math.max(0, summary.counts.requests - 1),
     failure: failed && {
-      task: job ? Object.values(taskTitle(job)).join(' ') : failed.jobId,
-      step: String(failed.nodeId ?? '').split('/').slice(1).join('/'),
+      task: job ? Object.values(taskTitle(job)).filter(Boolean).join(' ') : failed.jobId,
+      step: String(failed.nodeId ?? '').replace(`${failed.jobId}/`, ''),
       reason: failed.reason ?? ''
     },
-    result: now === 'done' && git?.resultSha && git.resultSha !== git.baseSha ? {
+    result: hasResult(summary) ? {
       files: git.filesChanged,
       added: git.additions,
       removed: git.deletions,
       branch: String(git.sourceBranch).replace('refs/heads/', ''),
       complete: git.complete,
       merged: extra.merged ?? false,
-      folder: extra.folder
+      folder: extra.folder,
+      obstacle: extra.obstacle
     } : undefined
   }
 }

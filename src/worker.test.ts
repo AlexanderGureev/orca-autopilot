@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import * as main from './worker'
 
 const run = 'R1'
@@ -15,8 +15,12 @@ const status = {
 }
 const replies = {
   history: { runs: [{ runId: run, closed: false, branch: 'refs/heads/main' }, { runId: 'R0', closed: false, branch: 'refs/heads/other' }] },
-  status
+  status,
+  inspect: { nodes: {} }
 }
+
+let worker: TestWorker
+afterEach(() => worker.deactivate())
 
 function project(files: Record<string, unknown>): string {
   const path = mkdtempSync(join(tmpdir(), 'orca-autopilot-'))
@@ -49,7 +53,7 @@ test('shows the queue of the focused branch and starts it in a terminal', async 
       'agent.launch': { terminalId: 't2' }
     }
   })
-  const worker = await mountWorker(main, { host })
+  worker = await mountWorker(main, { host })
   let view: any
   for (let i = 0; i < 100 && !(view?.kind === 'run' && view.others.length); i++) {
     view = await worker.request('view.get', { locale: 'en' })
@@ -72,7 +76,6 @@ test('shows the queue of the focused branch and starts it in a terminal', async 
   ])
   assert.deepEqual(worker.refusals, [])
   assert.deepEqual(worker.logs, [])
-  await worker.deactivate()
 })
 
 test('opens a result in the folder it already has and leaves edited folders alone', async () => {
@@ -87,7 +90,8 @@ test('opens a result in the folder it already has and leaves edited folders alon
   const gitResult = { resultSha: git('rev-parse', 'HEAD'), baseSha: 'b', sourceBranch: 'refs/heads/main', complete: true }
   writeReplies(path, {
     history: { runs: [{ runId: run, closed: true, branch: 'refs/heads/main' }] },
-    status: { ...status, state: 'succeeded', gitResult }
+    status: { ...status, state: 'succeeded', queueWorkspace: 'git', gitResult },
+    inspect: replies.inspect
   })
   const ap = join(path, 'ap')
   writeFileSync(ap, '#!/bin/sh\ncat "$PWD/$1.json"\n')
@@ -109,7 +113,7 @@ test('opens a result in the folder it already has and leaves edited folders alon
       'commands.run': { ran: true }
     }
   })
-  const worker = await mountWorker(main, { host })
+  worker = await mountWorker(main, { host })
   const target = { project: 'w1', run }
   let view: any
   for (let i = 0; i < 100 && view?.kind !== 'run'; i++) {
@@ -128,5 +132,4 @@ test('opens a result in the folder it already has and leaves edited folders alon
   const reply = await worker.request('result.tidy', target)
   assert.equal(!reply.ok && reply.code, 'changed')
   assert.deepEqual(worker.refusals, [])
-  await worker.deactivate()
 })

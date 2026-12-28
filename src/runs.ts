@@ -1,0 +1,194 @@
+// Projects and their runs. Open runs are followed all the time, closed ones are read once on demand:
+// they do not change any more.
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { ApError, call, follow, type Stream } from './ap.ts'
+import type { Definitions } from './view.ts'
+
+const NEAR_MS = 3_000
+const FAR_MS = 30_000
+const READERS = 4
+
+export interface Run {
+  id: string
+  /** The line of ap history. Its state may be null while the run is being written. */
+  row: any
+  summary?: any
+  problem?: ApError
+  definitions: Definitions
+  stream?: Stream
+  merged?: { key: string; value: boolean }
+}
+
+export interface Project {
+  id: string
+  name: string
+  path: string
+  branch: string
+  projectId?: string | null
+  /** Newest first, as ap history lists them. */
+  runs: Map<string, Run>
+  /** The run the person picked in the list. Without it the panel shows the current one. */
+  picked?: string
+  problem?: ApError
+  checking?: boolean
+  timer?: ReturnType<typeof setTimeout>
+}
+
+export const short = (branch: string | null | undefined) => (branch ?? '').replace('refs/heads/', '')
+const known = (error: unknown) => (error instanceof ApError ? error : new ApError('reply', String(error)))
+
+/** Every worktree of a repository lists the runs of all branches. */
+const own = (project: Project, run: Run) => !run.row.branch || short(run.row.branch) === project.branch
+
+export function current(project: Project): Run | undefined {
+  const runs = [...project.runs.values()].filter((run) => own(project, run))
+  const open = runs.filter((run) => !run.row.closed)
+  // The queue is the main work. A direct workflow beside it does not take the screen over.
+  return open.find((run) => run.row.queueWorkspace) ?? open[0] ?? runs[0]
+}
+
+export const shown = (project: Project): Run | undefined =>
+  (project.picked && project.runs.get(project.picked)) || current(project)
+
+export const asks = (run: Run): boolean => !run.row.closed && run.summary?.counts.requests > 0
+
+export class Follower {
+  readonly projects = new Map<string, Project>()
+  command = ''
+  private stopped = false
+  private orca: OrcaWorkerApi
+  private changed: () => void
+  private watched: (project: Project) => 'list' | 'run' | undefined
+
+  /** `watched` says what of the project is on screen now. */
+  constructor(orca: OrcaWorkerApi, changed: () => void, watched: (project: Project) => 'list' | 'run' | undefined) {
+    this.orca = orca
+    this.changed = changed
+    this.watched = watched
+  }
+
+  async discover(): Promise<void> {
+    const { workspaces } = await this.orca.host.call('workspace.list')
+    const seen = new Set<string>()
+    for (const one of workspaces) {
+      if (one.hostId && one.hostId !== 'local') continue
+      // Orca also lists the detached worktrees in which Autopilot's own agents work.
+      if (one.kind === 'worktree' && !one.branch) continue
+      if (!existsSync(join(one.path, 'autopilot.toml'))) continue
+      seen.add(one.id)
+
+      const info = { name: one.project ?? one.name, branch: short(one.branch), projectId: one.projectId }
+      const project = this.projects.get(one.id)
+      if (project) Object.assign(project, info)
+      else {
+        this.projects.set(one.id, { id: one.id, path: one.path, runs: new Map(), ...info })
+        void this.check(this.projects.get(one.id)!)
+      }
+    }
+    for (const project of [...this.projects.values()]) if (!seen.has(project.id)) this.forget(project)
+  }
+
+  async check(project: Project): Promise<void> {
+    if (this.stopped || project.checking) return
+    project.checking = true
+    clearTimeout(project.timer)
+
+    try {
+      const { runs } = await call(this.command, project.path, ['history'])
+      const before = project.runs
+      project.runs = new Map(runs.map((row: any) => {
+        const run = before.get(row.runId) ?? { id: row.runId, row, definitions: {} }
+        run.row = row
+        return [run.id, run]
+      }))
+      for (const [id, run] of before) if (!project.runs.has(id)) run.stream?.stop()
+      project.problem = undefined
+      await this.read(project)
+    } catch (error) {
+      project.problem = known(error)
+    }
+
+    project.checking = false
+    this.schedule(project)
+    this.changed()
+  }
+
+  /** Reads the summaries that the screen and the status bar need and do not have. */
+  async read(project: Project): Promise<void> {
+    const all = this.watched(project) === 'list'
+    const onScreen = shown(project)
+    const queue = [...project.runs.values()].filter((run) => {
+      if (run.stream || (run.row.closed && run.summary?.runId && !run.summary.active)) return false
+      return all || run === onScreen || (!run.row.closed && own(project, run))
+    })
+    const reader = async () => {
+      for (let run = queue.shift(); run; run = queue.shift()) {
+        await this.status(project, run)
+        if (all) this.changed()
+      }
+    }
+    await Promise.all(Array.from({ length: READERS }, reader))
+  }
+
+  private async status(project: Project, run: Run): Promise<void> {
+    try {
+      run.summary = await call(this.command, project.path, ['status', '--run', run.id])
+      run.problem = undefined
+    } catch (error) {
+      run.problem = known(error)
+      return
+    }
+    if (run.summary.live && !run.stream && this.holds(project, run)) this.watch(project, run)
+  }
+
+  private watch(project: Project, run: Run): void {
+    run.stream = follow(this.command, project.path, ['watch', '--run', run.id], (summary) => {
+      run.summary = summary
+      this.changed()
+    }, () => {
+      run.stream = undefined
+      void this.check(project)
+    })
+  }
+
+  private holds(project: Project, run: Run): boolean {
+    return !this.stopped && this.projects.get(project.id) === project && project.runs.get(run.id) === run
+  }
+
+  private schedule(project: Project): void {
+    clearTimeout(project.timer)
+    if (this.stopped || this.projects.get(project.id) !== project) return
+    project.timer = setTimeout(() => void this.check(project), this.watched(project) ? NEAR_MS : FAR_MS)
+  }
+
+  /** Reads the plans of the run until every operation is known. */
+  definitions(project: Project, run: Run, operations: string[]): Promise<Definitions> {
+    const missing = () => operations.some((one) => !run.definitions[one])
+    if (!missing()) return Promise.resolve(run.definitions)
+    return new Promise((done) => {
+      const stream = follow(this.command, project.path, ['events', '--run', run.id], ({ event }) => {
+        Object.assign(run.definitions, event?.plan?.definitions)
+        if (missing()) return
+        stream.stop()
+        done(run.definitions)
+      }, () => done(run.definitions))
+    })
+  }
+
+  private forget(project: Project): void {
+    clearTimeout(project.timer)
+    for (const run of project.runs.values()) run.stream?.stop()
+    this.projects.delete(project.id)
+  }
+
+  clear(): void {
+    for (const project of [...this.projects.values()]) this.forget(project)
+  }
+
+  stop(): void {
+    this.stopped = true
+    this.clear()
+  }
+}

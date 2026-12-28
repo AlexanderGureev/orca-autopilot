@@ -1,12 +1,14 @@
 // Walks the demo queue through the panel the way a person does and saves a picture of each state.
-//   node dev/tour.mts queue|question|return|accept|approval|failure|missing
-import { execFileSync } from 'node:child_process'
+//   node dev/tour.mts queue|question|return|accept|approval|history|failure|missing
+import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { chromium, type Page } from 'playwright-core'
 import { speak } from '../src/text.ts'
 
+const run = promisify(execFile)
 const route = process.argv[2] ?? 'question'
 const locale = process.env.LOCALE ?? 'en'
 const words = speak(locale)
@@ -19,7 +21,7 @@ Object.assign(process.env, {
   ...(route === 'failure' && { DEMO_FAIL: 'impl' }),
   ...(route === 'missing' && { AP: '/nowhere/ap' })
 })
-const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], queue: ['010', '011', '012', '013', '014'] }[route]!
+const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], history: ['010'], queue: ['010', '011', '012', '013', '014'] }[route]!
 execFileSync(join(root, 'demo/reset'), ['--force', ...tasks])
 
 const { start } = await import('./harness.mts')
@@ -91,7 +93,6 @@ const routes: Record<string, () => Promise<void>> = {
 
   async return() {
     await press(words.start)
-    await page.locator('[data-task=J1]').click()
     await wait(words.returns(1))
     expect('steps', await steps(), ['impl', 'architecture', 'review', words.commit])
     await shot('returned')
@@ -135,6 +136,61 @@ const routes: Record<string, () => Promise<void>> = {
     await press(words.confirmAdd)
     await wait(words.start)
     await shot('queue')
+  },
+
+  // One run is merged, main has moved on past the next one, a queue waits and a workflow asks.
+  async history() {
+    await wait(words.start)
+    await press(words.runs)
+    await wait(words.now)
+    await shot('one')
+    await press(words.back)
+
+    const shop = join(process.env.DEMO_ROOT!, 'shop')
+    const ap = (...args: string[]) => run(join(root, 'demo/ap'), [...args, '--json'], { cwd: shop })
+    const git = (...args: string[]) => run('git', args, { cwd: shop })
+    await ap('run')
+    await wait(words.checked)
+    await press(words.merge('main'))
+    await press(words.yesMerge)
+    await wait(words.merged('main'))
+    await ap('add', '013')
+    await ap('run')
+    await git('commit', '-q', '--allow-empty', '-m', 'Another change')
+    await ap('add', '012', '014')
+    await ap('run', '--workflow', 'notes').catch(() => 'It stops at the question.')
+
+    const alert = page.locator('.alert')
+    await alert.waitFor()
+    await wait(words.start)
+    await shot('alert')
+    await alert.click()
+    await wait('formal or friendly')
+    expect('steps', await steps(), ['draft', 'proofread'])
+    await shot('workflow')
+    await page.getByLabel(words.yourAnswer).fill('Friendly.')
+    await press(words.answerAndGo)
+    await page.getByText(words.finished, { exact: true }).waitFor()
+
+    await press(words.toRuns)
+    await wait(words.notInMain)
+    const rows = async () => (await page.locator('[data-run]').allTextContents()).map((text) => text.replace(/\d+:\d+.*/, ''))
+    expect('runs', await rows(), [
+      `012–014${words.phase.queued}`, 'notes', `013 dark-theme${words.notInMain}`, `010 export-csv${words.inMain}`
+    ])
+    await shot('list')
+
+    await page.locator('[data-run]', { hasText: '013' }).click()
+    await wait(words.errors.diverged!)
+    expect('merge is offered', await page.locator('[data-act=merge]').count(), 0)
+    await shot('old')
+    await press(words.review)
+    await page.locator('[data-act=review]:enabled').waitFor()
+    const log = await run('git', ['log', '--format=%s', '-1', 'result-013'], { cwd: shop })
+    expect('review folder holds the old result', /J1:/.test(log.stdout), true)
+
+    await press(words.toCurrent)
+    await wait(words.start)
   },
 
   async approval() {

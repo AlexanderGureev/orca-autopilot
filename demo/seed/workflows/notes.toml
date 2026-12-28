@@ -1,0 +1,11 @@
+version = 1
+description = "Release notes with a question for the owner"
+
+[[nodes]]
+id = "draft"
+uses = "shop.notes@1"
+
+[[nodes]]
+id = "proofread"
+uses = "shop.proofread@1"
+after = ["draft"]

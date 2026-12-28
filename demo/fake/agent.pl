@@ -21,7 +21,8 @@ sub setting {
 
 my $input = decode_json(do { local $/; <STDIN> });
 my $q = $input->{request};
-my ($job, $step) = $q->{nodeId} =~ m{^([^/]+)/(.+)$};
+# A direct workflow has no job in its step paths.
+my ($step) = $q->{nodeId} =~ m{([^/]+)$};
 my $pace = setting('pace') || 1;
 # A continued step keeps its session, any other attempt opens a new one.
 my ($session) = grep { defined } map { $ARGV[$_] =~ /^(?:--)?resume$/ ? $ARGV[$_ + 1] : undef } 0 .. $#ARGV;
@@ -98,6 +99,14 @@ if ($step eq 'impl') {
     put("spec/archive/$id-$name-log.md",
         "+++\nformat = 1\nstate = \"completed\"\n+++\n\n1. src/$name.txt describes the feature.\n\nThe project check passed.\n");
     reply({status => 'completed', outputs => {}, message => 'Done, the checks pass.'});
+}
+
+if ($step eq 'draft') {
+    say_line('Collecting what changed in the shop.');
+    rest(4);
+    reply({status => 'blocked', message => 'Should the notes be formal or friendly?'}) unless exists $q->{answer};
+    say_line('Writing the notes in the tone you chose.');
+    rest(4);
 }
 
 if ($step eq 'architecture' || $step eq 'review') {

@@ -32,3 +32,15 @@ description = "Check the behaviour"
 instruction = "Demo. Review the behaviour without editing."
 inputs.subject = { type = "string" }
 outputs.accepted = { type = "boolean" }
+
+[operations."shop.notes@1"]
+kind = "agent"
+executor = "claude"
+description = "Draft the release notes"
+instruction = "Demo. Draft the release notes and ask the owner about their tone."
+
+[operations."shop.proofread@1"]
+kind = "agent"
+executor = "codex"
+description = "Check the draft"
+instruction = "Demo. Check the draft."
