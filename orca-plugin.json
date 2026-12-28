@@ -53,16 +53,6 @@
         "type": "string",
         "default": "",
         "placeholder": "~/.local/bin/ap"
-      },
-      {
-        "key": "agent",
-        "title": "Agent for discussions",
-        "type": "string",
-        "default": "claude",
-        "enum": [
-          "claude",
-          "codex"
-        ]
       }
     ]
   },

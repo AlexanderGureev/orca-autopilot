@@ -140,6 +140,7 @@ export function steps(
     lane: Math.min(own.filter((other) => level(other) === level(id)).indexOf(id), 3),
     from: nearest(id).map((other) => own.indexOf(other)),
     since: started.get(id),
+    log: nodes[id].attemptIds.length ? id : undefined,
     said: said.get(id),
     returns: summary.counts.repairs[id] ?? 0
   }))
@@ -148,6 +149,9 @@ export function steps(
     const marks = service.map((id) => stepMark(nodes[id]))
     const late = service.filter((id) => nearest(id).length === 0 || rows.every((row) => row.mark === 'done'))
     const working = late.find((id) => stepMark(nodes[id]) === 'run')
+    // The project check is what there is to read, unless another part works or has failed.
+    const speaks = working ?? service.find((id) => stepMark(nodes[id]) === 'fail')
+      ?? service.find((id) => nodes[id].operation === 'git.verify@1' && nodes[id].attemptIds.length)
     const last = own.filter((id) => !own.some((other) => nearest(other).includes(id)))
     rows.push({
       id: `${job}/`,
@@ -160,6 +164,7 @@ export function steps(
       lane: 0,
       from: last.map((id) => own.indexOf(id)),
       since: working ? started.get(working) : undefined,
+      log: speaks,
       returns: 0
     })
   }

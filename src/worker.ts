@@ -2,14 +2,18 @@
 // run state of its own: a restart reads everything again from ap.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ApError, call, follow, resolve, type Stream } from './ap.ts'
-import type { Failure, Item, Question, Reply, Row, Target, View } from './protocol.ts'
-import { cli, exec, folder, isMerged, merge, obstacle, openFolder, spent, tidy, tips } from './results.ts'
+import { agents, orcaCli } from './cli.ts'
+import type { Failure, Item, Question, Reply, Row, Run as RunView, Session, Target, View } from './protocol.ts'
+import { folder, isMerged, merge, obstacle, openFolder, spent, tidy, tips } from './results.ts'
 import { asks, current, Follower, type Project, type Run, short, shown } from './runs.ts'
+import { SessionLog } from './sessions.ts'
 import { speak } from './text.ts'
-import { activeTask, hasResult, question, row, run as runView, steps, taskTitle, title } from './view.ts'
+import { activeTask, hasResult, question, row, run as viewOf, steps, taskTitle, title } from './view.ts'
 
 const HOLD_MS = 100_000
 const HOLD_GAP_MS = 2_000
+// Orca takes 200 posts in 10 seconds. A busy log would ask for more.
+const POST_GAP_MS = 80
 
 const quoted = (text: string) => (/^[\w./:@-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`)
 // Orca passes plain JSON only and refuses a field that is present but undefined.
@@ -37,6 +41,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let asked: { id: string; question: Question } | undefined
   // The summary may still name a question for a moment after its answer.
   let answeredId: string | undefined
+  let session: SessionLog | undefined
   let details: { job: string; cursor: number; data: any } | undefined
   let posted = ''
   let busy = false
@@ -61,9 +66,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     const left = previous && runs.projects.get(previous)
     if (left) left.picked = undefined
     listing = false
+    closeSession()
     const project = inFocus()
     if (project) await runs.check(project)
     else await refresh()
+  }
+
+  function closeSession(): void {
+    session?.stop()
+    session = undefined
   }
 
   // ---- what the panel shows
@@ -128,10 +139,29 @@ export default function activate(orca: OrcaWorkerApi): void {
             : undefined)))
       : undefined
     if (!run?.summary) return { kind: run ? 'reading' : 'empty', ...base, rows }
-    return { kind: 'run', ...base, rows, picked: run !== current(project), run: await shape(project, run, at) }
+    const shape = await shapeOf(project, run, at)
+    return {
+      kind: 'run', ...base, rows, picked: run !== current(project), run: shape, session: await sessionOf(project, run, shape)
+    }
   }
 
-  async function shape(project: Project, run: Run, at: Map<string, string>) {
+  async function sessionOf(project: Project, run: Run, shape: RunView): Promise<Session | undefined> {
+    const open = session
+    if (open?.run !== run.id) return undefined
+    const row = shape.open?.steps.find((step) => step.log === open.node)
+    if (!row) return undefined
+    await open.sync(ap, project, run)
+    const task = shape.tasks.find((one) => one.id === shape.open!.task)!
+    return open.view({
+      task: [task.key, task.name].filter(Boolean).join(' '),
+      name: row.name,
+      who: row.who,
+      mark: row.mark,
+      since: row.since
+    })
+  }
+
+  async function shapeOf(project: Project, run: Run, at: Map<string, string>): Promise<RunView> {
     const { summary } = run
     const open = summary.attention.find((one: any) => one.requestId && one.requestId !== answeredId)?.requestId
     if (!open || run.row.closed) asked = undefined
@@ -158,7 +188,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const merged = hasResult(summary) && (await isMerged(project, run, at))
     const extra = merged ? await folder(orca, project, run) : undefined
-    return runView(summary, {
+    return viewOf(summary, {
       question: asked?.question,
       merged,
       folder: extra && ((await spent(project, extra)) ? 'clean' : 'changed'),
@@ -191,6 +221,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       } catch (error) {
         log('refresh', error)
       }
+      if (again) await new Promise((next) => setTimeout(next, POST_GAP_MS))
     } while (again && !closed)
     busy = false
   }
@@ -206,7 +237,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ? { project: project!, run: own }
       : all.find((one) => one.run.summary.live)
     const one = waiting ?? failed ?? working
-    const now = one && runView(one.run.summary, {})
+    const now = one && viewOf(one.run.summary, {})
 
     void orca.host.call('statusBar.update', !now ? { id: 'run', visible: false } : {
       id: 'run',
@@ -286,6 +317,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('view.get', async ({ locale }) => {
     words = speak(locale)
     listing = false
+    closeSession()
     bar()
     return plain(await view())
   })
@@ -308,6 +340,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       posted = ''
       for (const voice of voices.values()) voice.stream.stop()
       voices.clear()
+      session?.stop()
     }, HOLD_GAP_MS)
     return null
   })
@@ -326,6 +359,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!project || project.id !== id || (run && !project.runs.has(run))) return moved()
     project.picked = run && run !== current(project)?.id ? run : undefined
     listing = false
+    closeSession()
     await runs.read(project)
     await refresh()
     return done
@@ -334,6 +368,26 @@ export default function activate(orca: OrcaWorkerApi): void {
     const project = aimed(target)
     if (!project || project !== inFocus()) return moved()
     chosen = { run: target.run!, task: id }
+    await refresh()
+    return done
+  })
+
+  orca.panels.handle('session.open', async ({ node, attempt, ...target }) => {
+    const project = aimed(target)
+    const run = project && shown(project)
+    if (!run?.summary || project !== inFocus()) return moved()
+    if (session?.run !== run.id || session.node !== node) {
+      closeSession()
+      session = new SessionLog(run.id, node, () => void refresh())
+    }
+    session.attempt = attempt
+    // The task stays open behind its session even when the work moves on to another one.
+    chosen = { run: run.id, task: openTask(run) ?? null }
+    await refresh()
+    return done
+  })
+  orca.panels.handle('session.close', async () => {
+    closeSession()
     await refresh()
     return done
   })
@@ -352,22 +406,31 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('run.start', (target) => act(target, (project, run) => drive(project, run, ['run'])))
   orca.panels.handle('run.screen', (target) => act(target, screen))
 
-  orca.panels.handle('run.discuss', (target) =>
+  orca.panels.handle('run.discuss', ({ node, ...target }) =>
     act(target, async (project, run) => {
       const command = quoted(ap)
-      const step = run.row.closed ? undefined : run.summary.attention[0]?.nodeId
+      const step = node ?? (run.row.closed ? undefined : run.summary.attention[0]?.nodeId)
       const read = [
-        asked && `${command} show ${quoted(asked.id)} --run ${run.id}`,
+        node && `${command} logs ${quoted(node)} --run ${run.id} --tail 200`,
+        asked && !node && `${command} show ${quoted(asked.id)} --run ${run.id}`,
         step && `${command} inspect ${quoted(step)} --run ${run.id}`,
         `${command} status --run ${run.id}`
       ].filter(Boolean).map((line) => `- ${line}`).join('\n')
-      const task = asked ? words.helpAnswer(asked.question.text) : run.row.closed ? words.helpPast : words.helpFailure
-      await orca.host.call('agent.launch', {
-        workspaceId: project.id,
-        agent: String((await orca.settings.get('agent')) ?? 'claude'),
-        prompt: `${task}\n\n${words.helpRules(read)}`
-      })
+      const task = node ? words.helpStep(node) : asked ? words.helpAnswer(asked.question.text) : run.row.closed ? words.helpPast : words.helpFailure
+      const { chosen: agent } = await agents(await orca.settings.get('agent'))
+      if (!agent) throw new ApError('no_agent', 'Orca found no installed agent')
+      // The way a new agent tab opens: a chat or a terminal, as the person set in Orca.
+      await orcaCli('agent', 'launch', '--agent', agent, '--worktree', project.id,
+        '--prompt', `${task}\n\n${words.helpRules(read)}`, '--focus')
     }))
+
+  orca.panels.handle('agents.get', async () => agents(await orca.settings.get('agent')))
+  orca.panels.handle('agents.choose', async ({ id }) => {
+    const { list } = await agents(id)
+    // Orca's default agent is not saved, so a change of it in Orca reaches the panel.
+    await orca.settings.set('agent', list.some((one) => one.id === id && !one.byDefault) ? id : '')
+    return agents(await orca.settings.get('agent'))
+  })
 
   orca.panels.handle('result.review', (target) =>
     act(target, async (project, run) => {
@@ -426,15 +489,17 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.commands.register('open', async () => {
     // The key starts with the publisher, which depends on where the plugin was installed from.
-    const { result } = JSON.parse((await exec(cli(), ['plugin', 'list', '--json'])).stdout)
-    const own = result.plugins.find((one: any) => one.pluginKey.endsWith('.autopilot') && one.status !== 'disabled')
-    if (own) await exec(cli(), ['plugin', 'open', own.pluginKey, '--panel', 'autopilot'])
+    const { plugins } = await orcaCli('plugin', 'list')
+    const own = plugins.find((one: any) => one.pluginKey.endsWith('.autopilot') && one.status !== 'disabled')
+    if (own) await orcaCli('plugin', 'open', own.pluginKey, '--panel', 'autopilot')
   })
 
   // ---- start and stop
 
   orca.events.on('workspace.changed', ({ context }) => focus(context))
-  const settings = orca.settings.onDidChange(() => void start())
+  const settings = orca.settings.onDidChange(({ key }) => {
+    if (key === 'command') void start()
+  })
 
   async function start(): Promise<void> {
     ap = resolve(String((await orca.settings.get('command')) ?? ''))
@@ -449,6 +514,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     closed = true
     settings.dispose()
     runs.stop()
+    session?.stop()
     for (const voice of voices.values()) voice.stream.stop()
   }
 }

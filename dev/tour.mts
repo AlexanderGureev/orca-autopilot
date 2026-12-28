@@ -1,7 +1,7 @@
 // Walks the demo queue through the panel the way a person does and saves a picture of each state.
-//   node dev/tour.mts queue|question|return|accept|approval|history|failure|missing
+//   node dev/tour.mts queue|question|return|accept|approval|history|session|failure|missing
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -17,11 +17,11 @@ const shots = join(root, 'dev/shots')
 mkdirSync(shots, { recursive: true })
 Object.assign(process.env, {
   DEMO_ROOT: join('/tmp/orca-autopilot-tour', `${route}-${locale}`),
-  DEMO_PACE: route === 'question' || route === 'queue' ? '0.4' : '0.12',
+  DEMO_PACE: /^(question|queue|session)$/.test(route) ? '0.4' : '0.12',
   ...(route === 'failure' && { DEMO_FAIL: 'impl' }),
   ...(route === 'missing' && { AP: '/nowhere/ap' })
 })
-const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], history: ['010'], queue: ['010', '011', '012', '013', '014'] }[route]!
+const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], queue: ['010', '011', '012', '013', '014'] }[route]!
 execFileSync(join(root, 'demo/reset'), ['--force', ...tasks])
 
 const { start } = await import('./harness.mts')
@@ -59,12 +59,27 @@ const routes: Record<string, () => Promise<void>> = {
     await shot('running')
 
     await wait('Import CSV only')
+    await shot('waits')
+    await page.locator('[data-act=ask]').click()
     const draft = page.getByLabel(words.yourAnswer)
     await draft.fill('CSV only.')
     await page.waitForTimeout(1_000)
     expect('draft', await draft.inputValue(), 'CSV only.')
     await shot('asked')
-    await press(words.discuss)
+    // The options are in sight, the background is one press away and stays open.
+    expect('folded', await page.getByText('Excel files also bring').isVisible(), false)
+    await page.getByText(words.readMore).click()
+    await shot('read')
+    await page.waitForTimeout(600)
+    expect('unfolded', await page.getByText('Excel files also bring').isVisible(), true)
+
+    await page.locator('[data-act=agents]').click()
+    await shot('agents')
+    await page.locator('[data-agent=codex]').click()
+    await press(`${words.discuss}: Codex`)
+    await page.locator('[data-act=discuss]:enabled').waitFor()
+    const cli = readFileSync(join(process.env.DEMO_ROOT!, 'cli.log'), 'utf8')
+    expect('launch', /^agent launch --agent codex --worktree shop --prompt .*Import CSV only[^]* --focus --json$/m.test(cli), true)
     await press(words.answer)
     await draft.waitFor({ state: 'detached' })
 
@@ -83,6 +98,7 @@ const routes: Record<string, () => Promise<void>> = {
     await shot('running')
     await wait('Import CSV only')
     await shot('asked')
+    await page.locator('[data-act=ask]').click()
     await page.getByLabel(words.yourAnswer).fill('CSV only.')
     await press(words.answer)
     await page.getByLabel(words.yourAnswer).waitFor({ state: 'detached' })
@@ -96,6 +112,37 @@ const routes: Record<string, () => Promise<void>> = {
     await wait(words.returns(1))
     expect('steps', await steps(), ['impl', 'architecture', 'review', words.commit])
     await shot('returned')
+
+    // The review that sent the work back is the first of two attempts.
+    await wait(words.checked)
+    await page.locator('[data-node="J1/review"]').click()
+    await wait(words.attempt(2, 2))
+    await page.locator('[data-act=attempt-back]').click()
+    await wait(words.attempt(1, 2))
+    await wait('The last day of the range')
+    await wait(words.notices.rejected!)
+    await shot('attempt')
+    await press(words.toQueue)
+    await page.locator('[data-node="J1/verify"]').click()
+    await wait('The check passed')
+    await shot('verify')
+  },
+
+  // The log of a working step grows on screen and does not lose what the person opened.
+  async session() {
+    await press(words.start)
+    await page.locator('[data-node="J1/impl"]').click()
+    await wait('Moving the colours')
+    await page.locator('.acts summary').first().click()
+    await shot('live')
+    await wait('Adding the theme switch')
+    expect('actions stay open', await page.locator('.acts details').first().getAttribute('open'), '')
+    await wait('Done, the checks pass')
+    await shot('done')
+    await press(`${words.askStep}: Claude`)
+    await page.locator('[data-act=discuss]:enabled').waitFor()
+    const cli = readFileSync(join(process.env.DEMO_ROOT!, 'cli.log'), 'utf8')
+    expect('launch', /logs J1\/impl --run/.test(cli), true)
   },
 
   async accept() {
@@ -166,8 +213,11 @@ const routes: Record<string, () => Promise<void>> = {
     await shot('alert')
     await alert.click()
     await wait('formal or friendly')
+    await shot('question')
+    await press(words.toQueue)
     expect('steps', await steps(), ['draft', 'proofread'])
     await shot('workflow')
+    await page.locator('[data-act=ask]').click()
     await page.getByLabel(words.yourAnswer).fill('Friendly.')
     await press(words.answerAndGo)
     await page.getByText(words.finished, { exact: true }).waitFor()
@@ -195,7 +245,8 @@ const routes: Record<string, () => Promise<void>> = {
 
   async approval() {
     await press(words.start)
-    await wait(words.approval)
+    await page.locator('[data-act=ask]').click()
+    await wait(/Accept criteria/)
     await shot('asked')
     await press(words.approve)
     await wait(words.checked)

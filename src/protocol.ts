@@ -21,8 +21,38 @@ export interface StepRow {
   /** Indexes of the rows this one follows. */
   from: number[]
   since?: number
+  /** The step whose log this row opens. Missing until the step has started. */
+  log?: string
   said?: string
   returns: number
+}
+
+export type Entry =
+  | { kind: 'message'; text: string }
+  | { kind: 'output'; text: string }
+  | { kind: 'acts'; items: { name: string; ok?: boolean }[]; count: number }
+  | { kind: 'notice'; code: string; text: string }
+
+/** The log of one step while it is open. */
+export interface Session {
+  node: string
+  task: string
+  name: string
+  who: string
+  mark: Mark
+  since?: number
+  /** Counted from zero. */
+  attempt: number
+  attempts: number
+  live: boolean
+  /** The beginning is left out. */
+  cut: boolean
+  entries: Entry[]
+}
+
+export interface Agents {
+  list: { id: string; name: string; byDefault: boolean }[]
+  chosen?: string
 }
 
 export interface Question {
@@ -107,6 +137,7 @@ export interface View {
   runs: number
   /** The list of runs while it is open. */
   rows?: Row[]
+  session?: Session
   /** Other projects with an open question. */
   others: { id: string; name: string }[]
 }
@@ -137,7 +168,12 @@ declare module 'orca' {
     'run.continue': { input: Target; output: Reply }
     'run.start': { input: Target; output: Reply }
     'run.screen': { input: Target; output: Reply }
-    'run.discuss': { input: Target; output: Reply }
+    /** Starts the chosen agent on the question, the failure, the finished run or one step. */
+    'run.discuss': { input: Target & { node?: string }; output: Reply }
+    'session.open': { input: Target & { node: string; attempt?: number }; output: Reply }
+    'session.close': { output: Reply }
+    'agents.get': { output: Agents }
+    'agents.choose': { input: { id: string }; output: Agents }
     'result.review': { input: Target; output: Reply }
     'result.merge': { input: Target; output: Reply }
     'result.tidy': { input: Target; output: Reply }

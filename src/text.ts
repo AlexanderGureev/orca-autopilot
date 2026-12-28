@@ -55,8 +55,24 @@ const en = {
   yourAnswer: 'Your answer',
   approve: 'Approve',
   reject: 'Reject',
-  discuss: 'Discuss with an agent',
-  explain: 'Look into it with an agent',
+  discuss: 'Discuss',
+  explain: 'Look into it',
+  askStep: 'Ask about this step',
+  chooseAgent: 'Choose an agent',
+  byDefault: 'default in Orca',
+  toQueue: 'Queue',
+  readMore: 'Read more',
+  attempt: (one: number, of: number) => `Attempt ${one} of ${of}`,
+  previous: 'Previous attempt',
+  following: 'Next attempt',
+  acts: (count: number) => `${count} ${count === 1 ? 'action' : 'actions'}`,
+  actsHidden: (count: number) => `${count} earlier`,
+  cut: 'The beginning of the log is not shown.',
+  silent: 'Nothing here yet.',
+  notices: {
+    rejected: 'The result was not accepted', failed: 'The step ended with an error', unstarted: 'The program did not start',
+    empty: 'No messages', gap: 'A part of the log is lost'
+  } as Record<string, string>,
   question: 'question',
   approval: 'needs a decision',
   version: 'Version',
@@ -106,6 +122,7 @@ const en = {
     stale_request: 'The question has changed. Read the new one and answer it.',
     changed: 'The result folder has changes of yours. Delete it yourself when you are done.',
     diverged: 'The branch has moved on, so the result needs a real merge.',
+    no_agent: 'Orca found no installed agent.',
     no_project: 'Orca does not know the project of this folder.',
     moved: 'The run has changed meanwhile. Check the screen and repeat.'
   } as Record<string, string>,
@@ -114,6 +131,7 @@ const en = {
   helpAnswer: (text: string) =>
     `An agent in an Autopilot run asked: “${text}”. Help me choose the answer: explain the options and what follows from them.`,
   helpPast: 'Go through a finished Autopilot run: what was done, what the reviews sent back and what to look at in the result.',
+  helpStep: (step: string) => `I want to understand the step ${step} of an Autopilot run. Tell me briefly what its agent did and why, then wait for my questions.`,
   helpFailure: 'An Autopilot run has stopped. Explain why and suggest what to do next.',
   helpRules: (read: string) =>
     `Read this first:\n${read}\n\nDo not answer the question for me and do not control the run. The decision is mine.`
@@ -155,8 +173,28 @@ const ru: Words = {
   yourAnswer: 'Ваш ответ',
   approve: 'Одобрить',
   reject: 'Отклонить',
-  discuss: 'Обсудить с агентом',
-  explain: 'Разобраться с агентом',
+  discuss: 'Обсудить',
+  explain: 'Разобраться',
+  askStep: 'Спросить о шаге',
+  chooseAgent: 'Выбрать агента',
+  byDefault: 'по умолчанию в Orca',
+  toQueue: 'Очередь',
+  readMore: 'Подробнее',
+  attempt: (one, of) => `Попытка ${one} из ${of}`,
+  previous: 'Предыдущая попытка',
+  following: 'Следующая попытка',
+  acts: (count) => {
+    const tail = count % 100
+    const last = count % 10
+    return `${count} ${tail > 10 && tail < 15 ? 'действий' : last === 1 ? 'действие' : last > 1 && last < 5 ? 'действия' : 'действий'}`
+  },
+  actsHidden: (count) => `и ещё ${count} раньше`,
+  cut: 'Начало журнала не показано.',
+  silent: 'Здесь пока ничего нет.',
+  notices: {
+    rejected: 'Результат не принят', failed: 'Шаг завершился ошибкой', unstarted: 'Программа не запустилась',
+    empty: 'Сообщений нет', gap: 'Часть журнала потеряна'
+  },
   question: 'вопрос',
   approval: 'нужно решение',
   version: 'Версия',
@@ -206,6 +244,7 @@ const ru: Words = {
     stale_request: 'Вопрос изменился. Прочитайте новый и ответьте на него.',
     changed: 'В папке результата есть ваши изменения. Удалите её сами, когда закончите.',
     diverged: 'Ветка ушла вперёд, без слияния результат не влить.',
+    no_agent: 'Orca не нашла установленных агентов.',
     no_project: 'Orca не знает проект этой папки.',
     moved: 'Запуск за это время сменился. Проверьте экран и повторите.'
   },
@@ -214,6 +253,7 @@ const ru: Words = {
   helpAnswer: (text) =>
     `Агент в запуске Autopilot задал вопрос: «${text}». Помоги мне выбрать ответ: объясни варианты и последствия.`,
   helpPast: 'Разбери завершённый запуск Autopilot: что сделано, что возвращали на доработку и на что обратить внимание в результате.',
+  helpStep: (step) => `Хочу разобраться в шаге ${step} запуска Autopilot. Кратко расскажи, что сделал его агент и почему, и жди моих вопросов.`,
   helpFailure: 'Запуск Autopilot остановился. Объясни причину и предложи, что сделать дальше.',
   helpRules: (read) =>
     `Сначала прочитай:\n${read}\n\nНе отвечай на вопрос за меня и не управляй запуском. Решение принимаю я.`

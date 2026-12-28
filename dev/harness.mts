@@ -41,8 +41,12 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
     const path = /^worktree (.+)$/m.exec(text)![1]!
     return { ...workspace, id: path, name: path.split('/').pop(), path, branch: /^branch refs\/heads\/(.+)$/m.exec(text)?.[1] ?? null }
   })
+  // The stand-in CLI never starts an agent, it only writes down what it was asked.
+  const installed = JSON.stringify({ ok: true, result: { agents: [
+    { id: 'claude', name: 'Claude', default: true }, { id: 'codex', name: 'Codex', default: false }, { id: 'opencode', name: 'OpenCode', default: false }
+  ] } })
   process.env.ORCA_CLI_COMMAND = join(shop, '../orca')
-  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\n`, { mode: 0o755 })
+  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\necho "$*" >> '${shop}/../cli.log'\nif [ "$1 $2" = 'agent installed' ]; then echo '${installed}'; exit; fi\nif [ "$1 $2" = 'agent launch' ]; then echo '{"ok":true,"result":{}}'; exit; fi\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\necho '{"ok":true,"result":{}}'\n`, { mode: 0o755 })
 
   const answers: Record<string, (params: any) => any> = {
     'workspace.list': () => ({ workspaces: [workspace, ...results()], truncated: false }),
@@ -64,20 +68,21 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
       }
       return { terminalId: `t${calls.length}` }
     },
-    'statusBar.update': (params) => ((self.bar = params), { ok: true }),
-    'agent.launch': () => ({ terminalId: 'agent' })
+    'statusBar.update': (params) => ((self.bar = params), { ok: true })
   }
   const call = async (method: string, params: any) => {
     calls.push({ method, params })
     if (!answers[method]) throw Object.assign(new Error(`Not in the harness: ${method}`), { code: 'unknown_method' })
     return answers[method](params)
   }
+  const saved: Record<string, unknown> = { command: process.env.AP ?? join(root, 'demo/ap') }
   const orca = {
     host: { call, has: () => true },
     commands: { register: () => ({ dispose() {} }) },
     events: { on: () => ({ dispose() {} }) },
     settings: {
-      get: async (key: string) => ({ command: process.env.AP ?? join(root, 'demo/ap'), agent: 'claude' })[key],
+      get: async (key: string) => saved[key],
+      set: async (key: string, value: unknown) => void (saved[key] = value),
       onDidChange: () => ({ dispose() {} })
     },
     panels: {

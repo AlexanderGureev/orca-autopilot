@@ -1,31 +1,33 @@
 // Draws the view the worker sends. Autopilot decides what is possible; the panel only offers it.
-import type { Item, Mark, Row, Run, StepRow, View } from './protocol.ts'
+import type { Agents, Entry, Item, Mark, Question, Row, Run, Session, StepRow, View } from './protocol.ts'
+import { esc, folded } from './markdown.ts'
 import { logo } from './logo.ts'
 import { clock, speak } from './text.ts'
 
-type Mode = { name: 'run' } | { name: 'runs' } | { name: 'add'; items?: Item[]; picked: Set<string>; added?: string[] }
+type Mode = { name: 'run' | 'runs' | 'ask' | 'session' } | { name: 'add'; items?: Item[]; picked: Set<string>; added?: string[] }
 
 const words = speak(orca.locale)
 
 let view: View | undefined
 let mode: Mode = { name: 'run' }
+let agents: Agents = { list: [] }
+let choosing = false
 let confirming = false
 let pending = ''
 let note = ''
 const drafts = new Map<string, string>()
 
 const $ = (id: string) => document.getElementById(id)!
-const esc = (text: unknown) =>
-  String(text).replace(/[&<>"']/g, (sign) => `&#${sign.charCodeAt(0)};`)
 
 const glyphs = {
   pause: '<rect x="3" y="2" width="3" height="10" rx="1"/><rect x="8" y="2" width="3" height="10" rx="1"/>',
   resume: '<path d="M4 2.2v9.6L11.5 7z"/>',
   runs: '<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="5.3"/><path d="M7 4v3.2l2.1 1.3"/></g>',
+  next: '<path d="m5.2 3 4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
   back: '<path d="M8.8 3 4.8 7l4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
 }
-const icon = (act: string, glyph: keyof typeof glyphs, label: string) =>
-  `<button type="button" class="icon" data-act="${act}" aria-label="${label}" title="${label}"${pending ? ' disabled' : ''}><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">${glyphs[glyph]}</svg></button>`
+const icon = (act: string, glyph: keyof typeof glyphs, label: string, off = false) =>
+  `<button type="button" class="icon" data-act="${act}" aria-label="${label}" title="${label}"${off || pending ? ' disabled' : ''}><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">${glyphs[glyph]}</svg></button>`
 const shapes: Record<Mark, string> = {
   done: '<path d="m2.5 7.5 3 3 6-7" stroke="var(--good)"/>',
   run: '<circle cx="7" cy="7" r="5" stroke="var(--line)"/><path class="turn" d="M7 2a5 5 0 0 1 5 5" stroke="var(--signal)"/>',
@@ -44,6 +46,16 @@ const blank = ([title, text]: string[], actions = '') =>
 const changes = ({ files, added, removed }: { files: number; added: number; removed: number }) =>
   `${words.files(files)} <span class="plus">+${added}</span> −${removed}`
 
+// One button starts the chosen agent, the other opens the choice right under it.
+function agentButton(label: string, main = false): string {
+  const chosen = agents.list.find((one) => one.id === agents.chosen)
+  const list = choosing ? `<div class="agents" role="group" aria-label="${words.chooseAgent}">${agents.list.map((one) =>
+    `<button type="button" data-agent="${esc(one.id)}" aria-pressed="${one.id === agents.chosen}"><span>${esc(one.name)}</span>${one.byDefault ? `<small>${words.byDefault}</small>` : ''}</button>`).join('')}</div>` : ''
+  const arrow = agents.list.length > 1
+    ? `<button type="button" class="button${main ? ' main' : ''}" data-act="agents" aria-label="${words.chooseAgent}" title="${words.chooseAgent}" aria-expanded="${choosing}"${pending ? ' disabled' : ''}><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m2 3.5 3 3 3-3"/></svg></button>` : ''
+  return `<span class="split">${button('discuss', chosen ? `${label}: ${chosen.name}` : label, main)}${arrow}</span>${list}`
+}
+
 // ---- parts of the screen
 
 function head(): string {
@@ -53,6 +65,11 @@ function head(): string {
   }
 
   const run = view.run
+  if (mode.name === 'ask' && run?.question) {
+    return `<div class="title">${icon('leave', 'back', words.toQueue)}<h1>${esc(run.question.task)}</h1></div>`
+  }
+  if (mode.name === 'session') return view.session ? sessionHead(view.session) : `<div class="title">${icon('leave', 'back', words.toQueue)}</div>`
+
   const control = run?.phase === 'running' ? 'pause' : run?.phase === 'paused' ? 'resume' : undefined
   const at = run?.finishedAt ?? run?.since
   const label = view.picked && at ? words.runOf(words.when(at, orca.locale)) : view.branch
@@ -75,6 +92,16 @@ function head(): string {
     <div class="totals"><span>${ready}</span><span${ticking ? ` data-total="${run.since}"` : ''}>${words.phase[run.phase] || spent}</span></div>`
 }
 
+function sessionHead(one: Session): string {
+  const many = one.attempts > 1
+    ? `<div class="totals"><span>${words.attempt(one.attempt + 1, one.attempts)}</span><span class="turns">${
+        icon('attempt-back', 'back', words.previous, one.attempt === 0)}${icon('attempt-next', 'next', words.following, one.attempt === one.attempts - 1)}</span></div>`
+    : ''
+  const time = one.since ? `<span class="time" data-since="${one.since}">${clock(Date.now() - one.since)}</span>` : ''
+  return `<div class="title">${icon('leave', 'back', words.toQueue)}<h1>${esc(one.name || words.commit)}</h1><span class="branch">${esc(one.who)}</span>${time}${mark(one.mark)}</div>
+    <div class="totals"><span>${esc(one.task)}</span></div>${many}`
+}
+
 // A question in another open run must not go unnoticed behind the one on screen.
 const alerts = () => (view?.asks ?? []).map((one) =>
   `<button type="button" class="task alert" data-run="${esc(one.id)}">${mark('ask')}<span class="name">${esc(one.title || words.queue)}</span><span class="state hot">${words.asks}</span></button>`).join('')
@@ -86,21 +113,13 @@ function card(): string {
 function about(run: Run | undefined): string {
   if (!run) return ''
   if (run.question) {
-    const ask = run.question
-    const more = run.moreQuestions ? `<p class="quiet">${words.more(run.moreQuestions)}</p>` : ''
-    if (ask.kind === 'approval') {
-      return `<section class="card ask"><h2>${esc(ask.task)} · ${words.approval}</h2><p class="text">${esc(ask.text)}</p>
-        ${ask.candidate ? `<p class="quiet">${words.version} ${esc(ask.candidate.version)} · ${changes(ask.candidate)}</p>` : ''}
-        <details><summary>${words.details}</summary><pre>${esc(ask.details ?? '')}</pre></details>
-        <div class="actions">${button('approve', words.approve, true)}${button('reject', words.reject)}${button('discuss', words.discuss)}</div>${more}</section>`
-    }
-    return `<section class="card ask"><h2>${esc(ask.task)} · ${words.question}</h2><p class="text">${esc(ask.text)}</p>
-      <textarea data-draft="${esc(ask.id)}" aria-label="${words.yourAnswer}" placeholder="${words.yourAnswer}"></textarea>
-      <div class="actions">${button('answer', run.live ? words.answer : words.answerAndGo, true)}${button('discuss', words.discuss)}</div>${more}</section>`
+    const { task, text } = run.question
+    const gist = text.replace(/[#*`>|]/g, '').split('\n').map((line) => line.trim()).find(Boolean) ?? ''
+    return `<button type="button" class="task alert" data-act="ask">${mark('ask')}<span class="name">${esc(task)}<small class="gist">${esc(gist)}</small></span></button>`
   }
   if (run.failure && run.phase !== 'done' && run.phase !== 'cancelled') {
     return `<section class="card fail"><h2>${esc(words.stepFailed(run.failure.step))}</h2><p class="text">${esc(run.failure.task)}</p>
-      <div class="actions">${button('discuss', words.explain, true)}</div></section>`
+      <div class="actions">${agentButton(words.explain, true)}</div></section>`
   }
   if (run.phase === 'queued') return `<div class="go">${button('start', words.start, true)}</div>`
   if (run.phase === 'stopped') return `<div class="go">${button('resume', words.resume, true)}</div>`
@@ -119,13 +138,42 @@ function about(run: Run | undefined): string {
   return ''
 }
 
+function askText(ask: Question): string {
+  return `${folded(ask.text, ask.id, words.readMore, 500)}
+    ${ask.candidate ? `<p class="quiet">${words.version} ${esc(ask.candidate.version)} · ${changes(ask.candidate)}</p>` : ''}
+    ${ask.details ? `<details data-key="exact"><summary>${words.details}</summary><pre>${esc(ask.details)}</pre></details>` : ''}`
+}
+
+function askFoot(run: Run): string {
+  const ask = run.question!
+  const more = run.moreQuestions ? `<p class="quiet">${words.more(run.moreQuestions)}</p>` : ''
+  return ask.kind === 'approval'
+    ? `${more}<div class="actions">${button('approve', words.approve, true)}${button('reject', words.reject)}${agentButton(words.discuss)}</div>`
+    : `${more}<textarea data-draft="${esc(ask.id)}" aria-label="${words.yourAnswer}" placeholder="${words.yourAnswer}"></textarea>
+      <div class="actions">${button('answer', run.live ? words.answer : words.answerAndGo, true)}${agentButton(words.discuss)}</div>`
+}
+
+function entryHtml(entry: Entry, index: number): string {
+  if (entry.kind === 'message') return folded(entry.text, `m${index}`, words.readMore, 900)
+  if (entry.kind === 'output') return `<pre>${esc(entry.text)}</pre>`
+  if (entry.kind === 'notice') return `<p class="quiet">${esc(words.notices[entry.code] ?? entry.text)}</p>`
+
+  const hidden = entry.count - entry.items.length
+  const last = entry.items.at(-1)!
+  const running = last.ok === undefined
+  return `<details data-key="a${index}"><summary>${words.acts(entry.count)}${running ? ` · ${esc(last.name)}` : ''}${
+    entry.items.some((one) => one.ok === false) ? ` <span class="bad">✕</span>` : ''}</summary><ul class="acts">${
+    hidden ? `<li class="quiet">${words.actsHidden(hidden)}</li>` : ''}${entry.items.map((one) =>
+    `<li>${esc(one.name)}<span class="${one.ok === false ? 'bad' : 'quiet'}">${one.ok === undefined ? '…' : one.ok ? '✓' : '✕'}</span></li>`).join('')}</ul></details>`
+}
+
 function stepRows(rows: StepRow[]): string {
   const lanes = Math.max(...rows.map((row) => row.lane)) + 1
   return `<div class="steps" style="--rail:${lanes * 14 + 12}px"><svg width="${lanes * 14 + 10}" fill="none" stroke="var(--line)" stroke-width="1.5" aria-hidden="true"></svg>${rows.map((row) => `
-    <div class="step ${row.mark}" data-step><span class="label">${esc(row.name || words.commit)}</span><span class="who">${esc(row.who)}</span><span class="time"${
+    <${row.log ? `button type="button" data-node="${esc(row.log)}"` : 'div'} class="step ${row.mark}" data-step><span class="label">${esc(row.name || words.commit)}</span><span class="who">${esc(row.who)}</span><span class="time"${
       row.mark === 'run' && row.since ? ` data-since="${row.since}">${clock(Date.now() - row.since)}`
         : `>${row.mark === 'done' ? (row.returns ? words.returns(row.returns) : '✓') : row.mark === 'ask' ? words.question : row.mark === 'fail' ? words.failed : ''}`
-    }</span></div>${row.said && row.mark === 'run' ? `<p class="said">${esc(row.said)}</p>` : ''}`).join('')}</div>`
+    }</span></${row.log ? 'button' : 'div'}>${row.said && row.mark === 'run' ? `<p class="said">${esc(row.said)}</p>` : ''}`).join('')}</div>`
 }
 
 function taskRows(run: Run): string {
@@ -170,6 +218,7 @@ function list(): string {
     ? `<p class="group">${words.waiting}</p>${view.others.map((one) => `<button type="button" class="task" data-project="${esc(one.id)}">${mark('ask')}<span class="name">${esc(one.name)}</span></button>`).join('')}`
     : ''
   if (mode.name === 'add') return picker(mode)
+  if (mode.name === 'ask' && view.run?.question) return askText(view.run.question)
   if (mode.name === 'runs') return view.rows ? runRows(view.rows) : blank([words.loading, ''])
   if (view.kind === 'problem') {
     const { code, message } = view.problem!
@@ -188,13 +237,53 @@ function foot(): string {
       ? button('add-now', words.confirmAdd, true) + button('add-again', words.cancel)
       : button('add-next', words.next, true, !mode.picked.size) + button('back', words.back)
   }
+  if (mode.name === 'ask' && view?.run?.question) return askFoot(view.run)
+  if (mode.name === 'session') return view?.session ? agentButton(words.askStep) : ''
   if (!view?.run || mode.name === 'runs') return ''
-  return button('screen', words.screen) + (!view.picked ? button('add', words.add) : /^(done|cancelled)$/.test(view.run.phase) ? button('discuss', words.discuss) : '')
+  return button('screen', words.screen) + (!view.picked ? button('add', words.add) : /^(done|cancelled)$/.test(view.run.phase) ? agentButton(words.discuss) : '')
 }
 
 // ---- drawing
 
 const drawn = new Map<string, string>()
+
+const opened = (root: Element) =>
+  new Set([...root.querySelectorAll<HTMLElement>('details[open]')].map((one) => one.dataset.key))
+function reopen(root: Element, keys: Set<string | undefined>): void {
+  for (const one of root.querySelectorAll<HTMLDetailsElement>('details')) one.open = keys.has(one.dataset.key)
+}
+
+let log = ''
+// A working session grows at the end. Only what changed is drawn again, and the view follows the end
+// unless the person has scrolled away from it.
+function drawSession(one: Session | undefined): void {
+  const main = document.querySelector('main')!
+  const key = one ? `${view!.run!.id} ${one.node} ${one.attempt}` : ''
+  const fresh = key !== log
+  const atEnd = fresh || main.scrollHeight - main.scrollTop - main.clientHeight < 40
+  log = key
+  const start = !one ? blank([words.loading, '']) : one.cut ? `<p class="quiet">${words.cut}</p>`
+    : one.entries.length ? '' : blank([words.silent, ''])
+  patch('list', `<div class="log" data-log="${esc(key)}">${start}</div>`)
+
+  const box = $('list').firstElementChild!
+  const offset = start ? 1 : 0
+  for (const [index, entry] of (one?.entries ?? []).entries()) {
+    const html = entryHtml(entry, index)
+    const old = box.children[index + offset] as HTMLElement | undefined
+    if (old && old.dataset.html === html) continue
+    const next = document.createElement('div')
+    next.className = `entry ${entry.kind}`
+    next.dataset.html = html
+    next.innerHTML = html
+    if (old) {
+      reopen(next, opened(old))
+      old.replaceWith(next)
+    } else box.append(next)
+  }
+  while (box.children.length > (one?.entries.length ?? 0) + offset) box.lastElementChild!.remove()
+  if (atEnd) main.scrollTop = main.scrollHeight
+}
 
 // Rewrites a part only when it changed, and gives the focus and the draft back.
 function patch(id: string, html: string): void {
@@ -204,8 +293,10 @@ function patch(id: string, html: string): void {
   const active = root.contains(document.activeElement) ? (document.activeElement as HTMLElement) : undefined
   const key = active && Object.entries(active.dataset)[0]
   const caret = active instanceof HTMLTextAreaElement ? [active.selectionStart, active.selectionEnd] : undefined
+  const open = opened(root)
 
   root.innerHTML = html
+  reopen(root, open)
   for (const area of root.querySelectorAll<HTMLTextAreaElement>('[data-draft]')) {
     area.value = drafts.get(area.dataset.draft!) ?? ''
   }
@@ -238,9 +329,11 @@ function rail(): void {
 }
 
 function draw(): void {
+  document.body.dataset.mode = mode.name
   patch('head', head())
   patch('card', card())
-  patch('list', list())
+  if (mode.name === 'session') drawSession(view?.session)
+  else patch('list', list())
   patch('foot', foot())
   $('note').textContent = note
   rail()
@@ -257,6 +350,7 @@ function show(next: View): void {
   if (next.run?.id !== view?.run?.id) confirming = false
   // The list of tasks to add belongs to the project it was read from.
   if (next.id !== view?.id) mode = { name: 'run' }
+  if (mode.name === 'ask' && !next.run?.question) mode = { name: 'run' }
   view = next
   draw()
 }
@@ -302,7 +396,29 @@ async function press(name: string): Promise<void> {
     case 'resume': return void (await ask(name, () => request('run.continue', shown())))
     case 'start': return void (await ask(name, () => request('run.start', shown())))
     case 'screen': return void (await ask(name, () => request('run.screen', shown())))
-    case 'discuss': return void (await ask(name, () => request('run.discuss', shown())))
+    case 'discuss': {
+      choosing = false
+      const node = mode.name === 'session' ? view!.session!.node : undefined
+      return void (await ask(name, () => request('run.discuss', { ...shown(), ...(node && { node }) }, slow)))
+    }
+    case 'agents':
+      choosing = !choosing
+      if (choosing) agents = await request('agents.get').catch(() => agents)
+      return draw()
+    case 'ask':
+      mode = { name: 'ask' }
+      draw()
+      return document.querySelector('main')!.scrollTo(0, 0)
+    case 'leave':
+      if (mode.name === 'session') void request('session.close')
+      mode = { name: 'run' }
+      choosing = false
+      return draw()
+    case 'attempt-back':
+    case 'attempt-next': {
+      const { node, attempt } = view!.session!
+      return void (await request('session.open', { ...shown(), node, attempt: attempt + (name === 'attempt-next' ? 1 : -1) }))
+    }
     case 'review': return void (await ask(name, () => request('result.review', shown(), slow)))
     case 'tidy': return void (await ask(name, () => request('result.tidy', shown(), slow)))
     case 'merge':
@@ -355,17 +471,40 @@ async function press(name: string): Promise<void> {
 
 async function pick(run: string | null): Promise<void> {
   await ask('pick', () => request('runs.pick', { project: view!.id!, run }))
+  // A run picked for its question opens on it.
+  mode = { name: run && view?.run?.question ? 'ask' : 'run' }
+  draw()
+}
+
+async function openSession(node: string): Promise<void> {
+  mode = { name: 'session' }
+  if (view) view.session = undefined
+  draw()
+  const reply = await request('session.open', { ...shown(), node }).catch((error) => ({ ok: false as const, code: 'failed', message: error.message }))
+  if (reply.ok) return
+  note = explain(reply)
   mode = { name: 'run' }
   draw()
 }
 
 document.addEventListener('click', (event) => {
+  const link = (event.target as Element).closest<HTMLElement>('[data-link]')
+  if (link) {
+    event.preventDefault()
+    void orca.shell?.openExternal(link.dataset.link!)
+    return
+  }
   const target = (event.target as Element).closest<HTMLElement>('button')
   if (!target) return
-  const { act, task, project, run } = target.dataset
+  const { act, task, project, run, node, agent } = target.dataset
   if (act) void press(act)
   if (task) void request('task.open', { ...shown(), id: view?.run?.open?.task === task ? null : task })
   if (run) void pick(run)
+  if (node) void openSession(node)
+  if (agent) {
+    choosing = false
+    void request('agents.choose', { id: agent }).then((next) => (agents = next)).finally(draw)
+  }
   if (project) void request('project.open', { id: project })
 })
 document.addEventListener('input', (event) => {
@@ -397,6 +536,10 @@ new ResizeObserver(rail).observe($('list'))
 setInterval(tick, 1_000)
 draw()
 void hold()
+void request('agents.get').then((found) => {
+  agents = found
+  draw()
+}, () => {})
 document.documentElement.lang = orca.locale
 void request('view.get', { locale: orca.locale }).then(show, (error) => {
   note = `${words.wentWrong}. ${error.message}`

@@ -1,14 +1,11 @@
 // The Git side of a result: where it is merged, what stops a merge and the workspace opened for review.
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ApError } from './ap.ts'
+import { exec, orcaCli } from './cli.ts'
 import type { Result } from './protocol.ts'
 import { type Project, type Run, short } from './runs.ts'
 import { resultName } from './view.ts'
 
-export const exec = promisify(execFile)
-export const cli = () => process.env.ORCA_CLI_COMMAND ?? 'orca'
 const git = (cwd: string, ...args: string[]) => exec('git', args, { cwd }).then((reply) => reply.stdout.trim())
 const contains = (cwd: string, sha: string, ref: string) =>
   git(cwd, 'merge-base', '--is-ancestor', sha, ref).then(() => true, () => false)
@@ -107,5 +104,5 @@ export async function tidy(orca: OrcaWorkerApi, project: Project, run: Run): Pro
   const one = await folder(orca, project, run)
   if (!one) return
   if (!(await spent(project, one))) throw new ApError('changed', one.path)
-  await exec(cli(), ['worktree', 'rm', '--worktree', one.id, '--delete-branch', '--json'])
+  await orcaCli('worktree', 'rm', '--worktree', one.id, '--delete-branch')
 }

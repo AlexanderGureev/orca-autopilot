@@ -1,7 +1,7 @@
 // Orca's stand-in host refuses undeclared access and wrong parameters. dev/tour.mts covers the
 // behaviour with the real ap, but its host accepts any call.
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
@@ -40,6 +40,12 @@ test('shows the queue of the focused branch and starts it in a terminal', async 
   writeFileSync(ap, '#!/bin/sh\ncat "$PWD/$1.json"\n')
   chmodSync(ap, 0o755)
 
+  // Discussing must never start a real agent from a test.
+  const log = join(path, 'cli.log')
+  process.env.ORCA_CLI_COMMAND = join(path, 'orca')
+  const installed = { ok: true, result: { agents: [{ id: 'codex', name: 'Codex' }, { id: 'claude', name: 'Claude', default: true }] } }
+  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\necho "$1 $2 $3 $4" >> '${log}'\necho '${JSON.stringify(installed)}'\n`, { mode: 0o755 })
+
   const host = mockHost({
     settings: { command: ap },
     results: {
@@ -49,8 +55,7 @@ test('shows the queue of the focused branch and starts it in a terminal', async 
           { id: 'w3', kind: 'worktree', name: 'docs', project: 'docs', projectId: 'p3', path: waits, branch: 'main', hostId: 'local' }],
         truncated: false
       },
-      'terminal.create': { terminalId: 't1' },
-      'agent.launch': { terminalId: 't2' }
+      'terminal.create': { terminalId: 't1' }
     }
   })
   worker = await mountWorker(main, { host })
@@ -65,7 +70,15 @@ test('shows the queue of the focused branch and starts it in a terminal', async 
   assert.deepEqual(view.run.tasks, [{ id: 'J1', key: '010', name: 'export', mark: 'wait', after: [] }])
 
   assert.deepEqual(await worker.request('run.start', { project: 'w1', run }), { ok: true })
+  // Orca's default agent until the person picks another. A pick of the default is not saved.
+  const launched = () => readFileSync(log, 'utf8').split('\n').filter((line) => line.startsWith('agent launch')).at(-1)
   assert.deepEqual(await worker.request('run.discuss', { project: 'w1', run }), { ok: true })
+  assert.equal(launched(), 'agent launch --agent claude')
+  assert.equal((await worker.request('agents.choose', { id: 'codex' })).chosen, 'codex')
+  await worker.request('run.discuss', { project: 'w1', run })
+  assert.equal(launched(), 'agent launch --agent codex')
+  await worker.request('agents.choose', { id: 'claude' })
+  assert.equal(host.data().settings.agent, '')
   // The person switched projects or the run was replaced between the drawing and the press.
   for (const target of [{ project: 'w2', run }, { project: 'w1', run: 'R0' }]) {
     const reply = await worker.request('run.start', target)

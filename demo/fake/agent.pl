@@ -36,11 +36,47 @@ sub say_line {
     emit($codex ? {type => 'item.completed', item => {type => 'agent_message', text => $text}}
                 : {type => 'assistant', message => {content => [{type => 'text', text => $text}]}});
 }
+my $calls = 0;
+sub use_tool {
+    my ($name, $target, $pause) = @_;
+    my $id = 'call_' . ++$calls;
+    emit($codex ? {type => 'item.started', item => {id => $id, type => 'command_execution', command => $target}}
+                : {type => 'assistant', message => {content => [{type => 'tool_use', id => $id, name => $name, input => {file_path => $target}}]}});
+    rest($pause // 0.6);
+    emit($codex ? {type => 'item.completed', item => {id => $id, type => 'command_execution', command => $target, exit_code => 0, aggregated_output => ''}}
+                : {type => 'user', message => {content => [{type => 'tool_result', tool_use_id => $id, content => 'ok'}]}});
+}
 sub put {
     my ($path, $text) = @_;
     open my $out, '>:encoding(UTF-8)', $path or die "$path: $!";
     print $out $text;
     close $out or die $!;
+}
+sub question_text {
+    return <<'TEXT';
+Import CSV only, or Excel too?
+
+1. **CSV only** (recommended). No new dependency, and the export already writes the same columns.
+2. **CSV and Excel.** Customers get both formats, but `xlsx` has to join the project.
+
+## What I found
+
+The customer list has 4 columns: name, phone, e-mail and note. The export from task 010 writes them in this order, so a CSV import can read its own files back without any settings.
+
+| | CSV | Excel |
+|---|---|---|
+| New dependency | no | `xlsx`, 2.1 MB |
+| Work left | an hour | a day |
+| Dates | as text | need a time zone |
+
+Excel files also bring *merged cells* and several sheets. I would have to ask which sheet to read:
+
+```
+importCustomers(file, { sheet: 'Customers', skip: 1 })
+```
+
+> If you choose CSV, I will leave Excel for a separate task.
+TEXT
 }
 sub reply {
     my $response = {response => $_[0]};
@@ -84,14 +120,17 @@ if ($step eq 'impl') {
     }
 
     say_line($plan->[0]);
-    rest(8);
+    use_tool('Read', $_) for "spec/actual/$id-$name.md", 'src/orders.txt';
+    rest(6);
     if ($name eq 'import-clients' && !exists $q->{answer}) {
         reply({status => 'blocked',
-               message => 'Import CSV only, or Excel too? Excel needs a new dependency.'});
+               message => question_text()});
     }
     say_line(exists $q->{answer} ? 'Got the answer, going on with the import.' : $plan->[1]);
     put("src/$name.txt", "Done: $name\n" . (exists $q->{answer} ? "Decision: $q->{answer}\n" : ''));
-    rest(7);
+    use_tool('Edit', "src/$name.txt");
+    use_tool('Bash', 'demo-verify', 1);
+    rest(5);
 
     mkdir 'spec/archive';
     my $spec = "spec/actual/$id-$name.md";
@@ -112,7 +151,8 @@ if ($step eq 'draft') {
 if ($step eq 'architecture' || $step eq 'review') {
     my $late = -f 'src/date-filter.txt' && $step eq 'review' && !$q->{previousOutputs};
     say_line($step eq 'review' ? 'Going through the scenarios of the spec.' : 'Checking the module boundaries.');
-    rest($step eq 'review' ? 9 : 6);
+    use_tool('Read', $_) for 'src/orders.txt', 'src';
+    rest($step eq 'review' ? 8 : 5);
 
     # Task 011 goes back to its author once.
     my $strict = 0;
