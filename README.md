@@ -6,7 +6,7 @@ A sidebar panel for [Autopilot](https://github.com/AlexanderGureev/autopilot): t
 
 - See which tasks run, who works on them and what they wait for.
 - Answer a question or approve a version without leaving your tab, or discuss it with an agent first.
-- Open the result as a separate workspace, then merge it after a confirmation.
+- Open the result as a separate workspace, merge it after a confirmation and delete that workspace. One with edits of yours stays.
 - The status bar shows when any of your projects needs an answer.
 
 The graph and the sessions open in `ap watch`.

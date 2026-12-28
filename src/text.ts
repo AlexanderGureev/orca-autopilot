@@ -60,6 +60,7 @@ const en = {
   merge: (branch: string) => `Merge into ${branch}`,
   confirmMerge: (branch: string) => `Merge the result into ${branch}?`,
   yesMerge: 'Merge',
+  tidy: 'Delete the result folder',
   cancel: 'Cancel',
 
   screen: 'Graph and sessions',
@@ -79,6 +80,7 @@ const en = {
     branch: 'The project folder is on another branch. Switch to the original one and try again.',
     partial: 'The result is incomplete, it is too early to merge.',
     stale_request: 'The question has changed. Read the new one and answer it.',
+    changed: 'The result folder has changes of yours. Delete it yourself when you are done.',
     diverged: 'The branch has moved on, so the result needs a real merge.',
     no_project: 'Orca does not know the project of this folder.',
     moved: 'The run has changed meanwhile. Check the screen and repeat.'
@@ -144,6 +146,7 @@ const ru: Words = {
   merge: (branch) => `Влить в ${branch}`,
   confirmMerge: (branch) => `Влить результат в ${branch}?`,
   yesMerge: 'Влить',
+  tidy: 'Удалить папку результата',
   cancel: 'Отмена',
 
   screen: 'Граф и сессии',
@@ -163,6 +166,7 @@ const ru: Words = {
     branch: 'Папка проекта сейчас на другой ветке. Переключитесь на исходную и повторите.',
     partial: 'Результат неполный, вливать его рано.',
     stale_request: 'Вопрос изменился. Прочитайте новый и ответьте на него.',
+    changed: 'В папке результата есть ваши изменения. Удалите её сами, когда закончите.',
     diverged: 'Ветка ушла вперёд, без слияния результат не влить.',
     no_project: 'Orca не знает проект этой папки.',
     moved: 'Запуск за это время сменился. Проверьте экран и повторите.'

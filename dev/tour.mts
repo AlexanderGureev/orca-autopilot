@@ -1,7 +1,7 @@
 // Walks the demo queue through the panel the way a person does and saves a picture of each state.
 //   node dev/tour.mts queue|question|return|accept|approval|failure|missing
 import { execFileSync } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { chromium, type Page } from 'playwright-core'
@@ -100,11 +100,30 @@ const routes: Record<string, () => Promise<void>> = {
   async accept() {
     await press(words.start)
     await wait(words.checked)
+    // A second press returns to the same folder.
+    for (const _ of [1, 2]) {
+      await press(words.review)
+      await page.locator('[data-act=review]:enabled').waitFor()
+    }
+    expect('result folders', harness.calls.filter((one) => one.method === 'workspace.create').map((one) => one.params.name), ['result-010'])
+
     await press(words.merge('main'))
     await shot('confirm')
     await press(words.yesMerge)
     await wait(words.merged('main'))
+    await wait(words.tidy)
     await shot('merged')
+
+    const note = join(process.env.DEMO_ROOT!, 'result-010/note.txt')
+    writeFileSync(note, 'mine')
+    await press(words.tidy)
+    await wait(words.errors.changed!)
+    expect('folder with a note', existsSync(note), true)
+    await shot('changed')
+    rmSync(note)
+    await press(words.tidy)
+    await page.getByText(words.tidy).waitFor({ state: 'detached' })
+    expect('folder', existsSync(join(process.env.DEMO_ROOT!, 'result-010')), false)
 
     await press(words.add)
     await page.locator('[data-pick="015"]').check()

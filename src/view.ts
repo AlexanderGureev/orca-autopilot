@@ -1,5 +1,5 @@
 // Turns Autopilot's JSON into what the panel shows. No processes and no clock here.
-import type { Mark, Question, Run, StepRow, Task } from './protocol.ts'
+import type { Mark, Question, Result, Run, StepRow, Task } from './protocol.ts'
 
 const MARKS: Record<string, Mark> = {
   completed: 'done',
@@ -19,6 +19,16 @@ export function taskTitle(job: any): { key: string; name: string } {
   const stem = file.replace(/\.[^.]+$/, '')
   const name = stem.startsWith(key) ? stem.slice(key.length).replace(/^-/, '') : stem
   return { key, name: name || job.workflow }
+}
+
+/** The name of the workspace and branch for a result: result-010-014. */
+export function resultName(summary: any): string {
+  const keys = summary.jobs.map((job: any) => {
+    const { key } = taskTitle(job)
+    return /^\d+/.exec(key)?.[0] ?? key.replace(/[^\w-]+/g, '-')
+  })
+  const sorted = [...new Set<string>(keys)].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+  return ['result', ...new Set([sorted[0], sorted.at(-1)])].join('-')
 }
 
 export function tasks(summary: any): Task[] {
@@ -174,7 +184,7 @@ function phase(summary: any): Run['phase'] {
 
 export function run(
   summary: any,
-  extra: { open?: Run['open']; question?: Question; merged?: boolean }
+  extra: { open?: Run['open']; question?: Question; merged?: boolean; folder?: Result['folder'] }
 ): Run {
   const failed = summary.attention.find((one: any) => one.kind === 'failed')
   const job = failed && summary.jobs.find((one: any) => one.jobId === failed.jobId)
@@ -202,7 +212,8 @@ export function run(
       removed: git.deletions,
       branch: String(git.sourceBranch).replace('refs/heads/', ''),
       complete: git.complete,
-      merged: extra.merged ?? false
+      merged: extra.merged ?? false,
+      folder: extra.folder
     } : undefined
   }
 }

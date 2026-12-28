@@ -1,5 +1,6 @@
 // Orca's stand-in host refuses undeclared access and wrong parameters. dev/tour.mts covers the
 // behaviour with the real ap, but its host accepts any call.
+import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,8 +21,12 @@ const replies = {
 function project(files: Record<string, unknown>): string {
   const path = mkdtempSync(join(tmpdir(), 'orca-autopilot-'))
   writeFileSync(join(path, 'autopilot.toml'), '')
-  for (const [name, data] of Object.entries(files)) writeFileSync(join(path, `${name}.json`), JSON.stringify({ version: 2, data }))
+  writeReplies(path, files)
   return path
+}
+
+function writeReplies(path: string, files: Record<string, unknown>): void {
+  for (const [name, data] of Object.entries(files)) writeFileSync(join(path, `${name}.json`), JSON.stringify({ version: 2, data }))
 }
 
 test('shows the queue of the focused branch and starts it in a terminal', async () => {
@@ -70,11 +75,19 @@ test('shows the queue of the focused branch and starts it in a terminal', async 
   await worker.deactivate()
 })
 
-test('opens the changes of a result in the workspace it already has', async () => {
-  const sha = 'a953e16'.padEnd(40, '0')
-  const path = project({
+test('opens a result in the folder it already has and leaves edited folders alone', async () => {
+  const path = project({})
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: path, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('commit', '-q', '--allow-empty', '-m', 'result')
+  const folder = join(path, '../', `${path.split('/').pop()}-result`)
+  // A person may have a branch prefix, and Orca numbers a taken name.
+  git('worktree', 'add', '-q', '-b', 'alex/result-010-2', folder)
+  const gitResult = { resultSha: git('rev-parse', 'HEAD'), baseSha: 'b', sourceBranch: 'refs/heads/main', complete: true }
+  writeReplies(path, {
     history: { runs: [{ runId: run, closed: true, branch: 'refs/heads/main' }] },
-    status: { ...status, state: 'succeeded', gitResult: { resultSha: sha, baseSha: 'b', sourceBranch: 'refs/heads/main', complete: true } }
+    status: { ...status, state: 'succeeded', gitResult }
   })
   const ap = join(path, 'ap')
   writeFileSync(ap, '#!/bin/sh\ncat "$PWD/$1.json"\n')
@@ -88,7 +101,7 @@ test('opens the changes of a result in the workspace it already has', async () =
       'workspace.list': {
         workspaces: [
           { ...row, id: 'w1', name: 'shop', path, branch: 'main' },
-          { ...row, id: 'w2', name: 'result', path: '/nowhere', branch: 'autopilot-a953e16' }
+          { ...row, id: 'w2', name: 'result-010', path: folder, branch: 'alex/result-010-2' }
         ],
         truncated: false
       },
@@ -97,16 +110,23 @@ test('opens the changes of a result in the workspace it already has', async () =
     }
   })
   const worker = await mountWorker(main, { host })
-  let reply: any
-  for (let i = 0; i < 100 && !reply?.ok; i++) {
-    reply = await worker.request('result.review', { project: 'w1', run })
+  const target = { project: 'w1', run }
+  let view: any
+  for (let i = 0; i < 100 && view?.kind !== 'run'; i++) {
+    view = await worker.request('view.get', { locale: 'en' })
     await new Promise((next) => setTimeout(next, 20))
   }
+  assert.equal(view.run.result.folder, 'clean')
 
-  assert.deepEqual(reply, { ok: true })
+  assert.deepEqual(await worker.request('result.review', target), { ok: true })
   assert.equal(host.callsOf('workspace.create').length, 0)
   const acts = host.calls.filter((one) => /^(workspace\.open|commands\.run)$/.test(one.method))
   assert.deepEqual(acts.map((one) => one.params), [{ workspaceId: 'w2' }, { action: 'sidebar.sourceControl.toggle' }])
+
+  // A commit of the person is not in main, so the folder stays.
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'mine'], { cwd: folder })
+  const reply = await worker.request('result.tidy', target)
+  assert.equal(!reply.ok && reply.code, 'changed')
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

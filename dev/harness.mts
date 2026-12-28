@@ -1,14 +1,14 @@
 // Runs the plugin's real worker and panel without Orca. The page talks to the worker over HTTP, and
 // "terminals" are plain child processes. Everything else, ap included, is real.
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createServer, type ServerResponse } from 'node:http'
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { join, resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
 const src = join(root, 'src')
-const shop = join(process.env.DEMO_ROOT!, 'shop')
+const shop = realpathSync(join(process.env.DEMO_ROOT!, 'shop'))
 
 // Orca refuses a reply with a field that is present but undefined.
 function strict(value: unknown, path = 'reply'): void {
@@ -35,8 +35,24 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
 
   const workspace = { id: 'shop', kind: 'worktree', name: 'shop', project: 'shop', projectId: 'p1', path: shop, branch: 'main', hostId: 'local' }
   const context = { workspaceId: 'shop', branch: 'main', displayName: 'shop', terminals: [] }
+  // Orca lists the worktrees of a project. Its CLI deletes them.
+  const inShop = (...args: string[]) => execFileSync('git', args, { cwd: shop, encoding: 'utf8' })
+  const results = () => inShop('worktree', 'list', '--porcelain').split('\n\n').slice(1).filter(Boolean).map((text) => {
+    const path = /^worktree (.+)$/m.exec(text)![1]!
+    return { ...workspace, id: path, name: path.split('/').pop(), path, branch: /^branch refs\/heads\/(.+)$/m.exec(text)?.[1] ?? null }
+  })
+  process.env.ORCA_CLI_COMMAND = join(shop, '../orca')
+  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\n`, { mode: 0o755 })
+
   const answers: Record<string, (params: any) => any> = {
-    'workspace.list': () => ({ workspaces: [workspace], truncated: false }),
+    'workspace.list': () => ({ workspaces: [workspace, ...results()], truncated: false }),
+    'workspace.create': ({ name, baseBranch }) => {
+      const path = join(shop, '..', name)
+      inShop('worktree', 'add', '-q', '-b', name, path, baseBranch)
+      return { workspaceId: path }
+    },
+    'workspace.open': () => ({ opened: true }),
+    'commands.run': () => ({ ran: true }),
     'workspace.readContext': () => context,
     'terminal.list': () => ({ terminals: [], truncated: false }),
     'terminal.focus': () => ({ focused: true }),

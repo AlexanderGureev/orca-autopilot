@@ -43,6 +43,8 @@ export interface Result {
   branch: string
   complete: boolean
   merged: boolean
+  /** The workspace opened for review, once the result is merged and it is no longer needed. */
+  folder?: 'clean' | 'changed'
 }
 
 export interface Run {
@@ -103,6 +105,7 @@ declare module 'orca' {
     'run.discuss': { input: Target; output: Reply }
     'result.review': { input: Target; output: Reply }
     'result.merge': { input: Target; output: Reply }
+    'result.tidy': { input: Target; output: Reply }
     'queue.items': { input: Target; output: { items: Item[] } | Failure }
     'queue.preview': { input: Target & { keys: string[] }; output: { added: string[] } | Failure }
     'queue.add': { input: Target & { keys: string[] }; output: Reply }

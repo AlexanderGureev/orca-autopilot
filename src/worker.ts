@@ -8,7 +8,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { ApError, call, follow, resolve, type Stream } from './ap.ts'
 import type { Failure, Item, Question, Reply, Target, View } from './protocol.ts'
 import { speak } from './text.ts'
-import { activeTask, type Definitions, question, run, steps, taskTitle } from './view.ts'
+import { activeTask, type Definitions, question, resultName, run, steps, taskTitle } from './view.ts'
 
 const exec = promisify(execFile)
 const FOCUSED_MS = 3_000
@@ -36,6 +36,9 @@ const quoted = (text: string) => (/^[\w./:@-]+$/.test(text) ? text : `'${text.re
 // Orca passes plain JSON only and refuses a field that is present but undefined.
 const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 const git = (cwd: string, ...args: string[]) => exec('git', args, { cwd }).then((r) => r.stdout.trim())
+const contains = (cwd: string, sha: string, ref: string) =>
+  git(cwd, 'merge-base', '--is-ancestor', sha, ref).then(() => true, () => false)
+const cli = () => process.env.ORCA_CLI_COMMAND ?? 'orca'
 
 let stopAll = () => {}
 export function deactivate(): void {
@@ -245,10 +248,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (summary.state === 'succeeded' && sha) {
       const head = await git(project.path, 'rev-parse', 'HEAD')
       if (merged?.key !== `${sha}/${head}`) {
-        const value = await git(project.path, 'merge-base', '--is-ancestor', sha, head).then(() => true, () => false)
-        merged = { key: `${sha}/${head}`, value }
+        merged = { key: `${sha}/${head}`, value: await contains(project.path, sha, head) }
       }
     } else merged = undefined
+
+    const folder = merged?.value ? await resultFolder(project, summary) : undefined
 
     return {
       kind: 'run',
@@ -256,6 +260,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       run: run(summary, {
         question: shown?.question,
         merged: merged?.value,
+        folder: folder && ((await spent(project, folder)) ? 'clean' : 'changed'),
         open: job && details ? { task: job, steps: steps(job, details.data, summary, plan, said) } : undefined
       })
     }
@@ -327,7 +332,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       void check(project)
       return done
     } catch (error) {
-      log('command', error)
+      // The panel shows a refusal to the person. The log is for what nobody expected.
+      if (!(error instanceof ApError)) log('command', error)
       void check(project)
       return failure(error)
     }
@@ -437,30 +443,50 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }))
 
+  // ---- the workspace of a result
+
   // The result gets a workspace of its own, on a branch that starts at the source branch. There Orca's
   // Source Control lists the whole result as committed on the branch.
-  async function resultWorkspace(project: Project, { resultSha, sourceBranch }: any): Promise<string> {
+  async function openResult(project: Project, summary: any): Promise<string> {
     if (!project.projectId) throw new ApError('no_project', 'Orca does not know the project of this folder')
-    const name = `autopilot-${resultSha.slice(0, 7)}`
-    const list = async () => (await orca.host.call('workspace.list')).workspaces
-    const known = (await list()).find((one) => one.projectId === project.projectId && short(one.branch) === name)
+    const known = await resultFolder(project, summary)
     if (known) return known.id
 
+    const { resultSha, sourceBranch } = summary.gitResult
     const { workspaceId } = await orca.host.call('workspace.create', {
       projectId: project.projectId,
-      name,
+      name: resultName(summary),
       baseBranch: short(sourceBranch),
       setup: 'skip'
     })
-    const created = (await list()).find((one) => one.id === workspaceId)
+    const { workspaces } = await orca.host.call('workspace.list')
+    const created = workspaces.find((one) => one.id === workspaceId)
     if (!created) throw new ApError('no_workspace', 'Orca did not list the new workspace')
     await git(created.path, 'merge', '--ff-only', resultSha)
     return workspaceId
   }
 
+  // Orca may put a prefix before a branch name and a number after it, so the content decides too.
+  async function resultFolder(project: Project, summary: any): Promise<{ id: string; path: string } | undefined> {
+    const name = resultName(summary)
+    const { workspaces } = await orca.host.call('workspace.list')
+    for (const one of workspaces) {
+      if (one.projectId !== project.projectId || one.id === project.id) continue
+      if (!short(one.branch).split('/').pop()!.startsWith(name)) continue
+      if (await contains(one.path, summary.gitResult.resultSha, 'HEAD')) return one
+    }
+    return undefined
+  }
+
+  /** Whether everything in the workspace is already in the project: no edits and no commits of its own. */
+  async function spent(project: Project, folder: { path: string }): Promise<boolean> {
+    if (await git(folder.path, 'status', '--porcelain')) return false
+    return contains(project.path, await git(folder.path, 'rev-parse', 'HEAD'), 'HEAD')
+  }
+
   orca.panels.handle('result.review', (target) =>
     act(target, async (project, summary) => {
-      const workspaceId = await resultWorkspace(project, summary.gitResult)
+      const workspaceId = await openResult(project, summary)
       await orca.host.call('workspace.open', { workspaceId })
       await orca.host.call('commands.run', { action: 'sidebar.sourceControl.toggle' })
     }))
@@ -474,6 +500,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (await git(project.path, 'status', '--porcelain')) throw new ApError('dirty', project.path)
       await git(project.path, 'merge', '--ff-only', resultSha)
+    }))
+
+  // Orca itself refuses to delete a folder with uncommitted files and keeps a branch that is not merged.
+  orca.panels.handle('result.tidy', (target) =>
+    act(target, async (project, summary) => {
+      const folder = await resultFolder(project, summary)
+      if (!folder) return
+      if (!(await spent(project, folder))) throw new ApError('changed', folder.path)
+      await exec(cli(), ['worktree', 'rm', '--worktree', folder.id, '--delete-branch', '--json'])
     }))
 
   orca.panels.handle('queue.items', async (target) => {
@@ -524,10 +559,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.commands.register('open', async () => {
     // The key starts with the publisher, which depends on where the plugin was installed from.
-    const cli = process.env.ORCA_CLI_COMMAND ?? 'orca'
-    const { result } = JSON.parse((await exec(cli, ['plugin', 'list', '--json'])).stdout)
+    const { result } = JSON.parse((await exec(cli(), ['plugin', 'list', '--json'])).stdout)
     const own = result.plugins.find((one: any) => one.pluginKey.endsWith('.autopilot') && one.status !== 'disabled')
-    if (own) await exec(cli, ['plugin', 'open', own.pluginKey, '--panel', 'autopilot'])
+    if (own) await exec(cli(), ['plugin', 'open', own.pluginKey, '--panel', 'autopilot'])
   })
 
   // ---- start and stop

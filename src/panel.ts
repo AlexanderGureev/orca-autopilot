@@ -84,10 +84,12 @@ function card(): string {
   if (run.phase === 'queued') return `<div class="go">${button('start', words.start, true)}</div>`
   if (run.phase === 'stopped') return `<div class="go">${button('resume', words.resume, true)}</div>`
   if (run.result) {
-    const { branch, complete, merged } = run.result
+    const { branch, complete, merged, folder } = run.result
+    const tidy = folder === 'clean' ? `<div class="actions">${button('tidy', words.tidy)}</div>`
+      : folder === 'changed' ? `<p class="quiet">${words.errors.changed}</p>` : ''
     const actions = confirming
       ? `<p class="quiet">${esc(words.confirmMerge(branch))}</p><div class="actions">${button('merge-now', words.yesMerge, true)}${button('merge-no', words.cancel)}</div>`
-      : merged ? '' : `<div class="actions">${button('review', words.review, true)}${complete ? button('merge', words.merge(branch)) : ''}</div>`
+      : merged ? tidy : `<div class="actions">${button('review', words.review, true)}${complete ? button('merge', words.merge(branch)) : ''}</div>`
     return `<section class="card"><h2>${esc(merged ? words.merged(branch) : complete ? words.checked : words.partial)}</h2>
       <p>${changes(run.result)}</p>${actions}</section>`
   }
@@ -263,6 +265,7 @@ async function press(name: string): Promise<void> {
     case 'screen': return void (await ask(name, () => request('run.screen', shown())))
     case 'discuss': return void (await ask(name, () => request('run.discuss', shown())))
     case 'review': return void (await ask(name, () => request('result.review', shown(), slow)))
+    case 'tidy': return void (await ask(name, () => request('result.tidy', shown(), slow)))
     case 'merge':
     case 'merge-no':
       confirming = name === 'merge'
