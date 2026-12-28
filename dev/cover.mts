@@ -1,4 +1,4 @@
-// Makes assets/cover.png from the pictures of the routes queue and conflict.
+// Makes assets/cover.png from the pictures of the routes board and crew.
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { chromium } from 'playwright-core'

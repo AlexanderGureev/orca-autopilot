@@ -2,13 +2,13 @@
   "manifestVersion": 2,
   "id": "autopilot",
   "name": "Autopilot",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "The Autopilot queue beside your work: progress, questions and the result.",
   "license": "MIT",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Three states of the Autopilot panel: the queue at work, a question from an agent and the checked result"
+    "alt": "Three screens of the Autopilot panel: all projects, a queue at work with a choice of agents and a question from an agent"
   },
   "homepage": "https://github.com/AlexanderGureev/autopilot",
   "engines": {
