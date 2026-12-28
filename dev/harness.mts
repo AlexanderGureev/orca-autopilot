@@ -2,7 +2,7 @@
 // "terminals" are plain child processes. Everything else, ap included, is real.
 import { execFileSync, spawn } from 'node:child_process'
 import { createServer, type ServerResponse } from 'node:http'
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { join, resolve } from 'node:path'
 
@@ -21,6 +21,8 @@ export interface Harness {
   calls: { method: string; params: any }[]
   bar: any
   logs: string[]
+  /** Ends the drivers this harness started, as a crash would. */
+  kill(): void
   close(): Promise<void>
 }
 
@@ -37,7 +39,8 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   const context = { workspaceId: 'shop', branch: 'main', displayName: 'shop', terminals: [] }
   // Orca lists the worktrees of a project. Its CLI deletes them.
   const inShop = (...args: string[]) => execFileSync('git', args, { cwd: shop, encoding: 'utf8' })
-  const results = () => inShop('worktree', 'list', '--porcelain').split('\n\n').slice(1).filter(Boolean).map((text) => {
+  // A local queue needs no repository.
+  const results = () => !existsSync(join(shop, '.git')) ? [] : inShop('worktree', 'list', '--porcelain').split('\n\n').slice(1).filter(Boolean).map((text) => {
     const path = /^worktree (.+)$/m.exec(text)![1]!
     return { ...workspace, id: path, name: path.split('/').pop(), path, branch: /^branch refs\/heads\/(.+)$/m.exec(text)?.[1] ?? null }
   })
@@ -49,8 +52,15 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   const models = JSON.stringify({ ok: true, result: { models: [
     { id: 'gpt-a', label: 'GPT A', isDefault: true, efforts: levels('low', 'medium', 'max') }, { id: 'gpt-b', label: 'GPT B', efforts: levels('low', 'medium') }
   ] } })
-  process.env.ORCA_CLI_COMMAND = join(shop, '../orca')
-  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\necho "$*" >> '${shop}/../cli.log'\nif [ "$1 $2" = 'agent installed' ]; then echo '${installed}'; exit; fi\nif [ "$1 $2" = 'agent models' ]; then [ "$4" = codex ] && echo '${models}' && exit; echo '{"ok":false,"error":{"code":"unsupported","message":"No models"}}'; exit 1; fi\nif [ "$1 $2" = 'agent launch' ]; then echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_1"}}}'; exit; fi\nif [ "$1" = terminal ]; then echo '{"ok":true,"result":{}}'; exit; fi\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\necho '{"ok":true,"result":{}}'\n`, { mode: 0o755 })
+  // Beside the link to the project, never beside the project itself.
+  process.env.ORCA_CLI_COMMAND = join(process.env.DEMO_ROOT!, 'orca')
+  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\necho "$*" >> '${process.env.DEMO_ROOT}/cli.log'\nif [ "$1 $2" = 'agent installed' ]; then echo '${installed}'; exit; fi\nif [ "$1 $2" = 'agent models' ]; then [ "$4" = codex ] && echo '${models}' && exit; echo '{"ok":false,"error":{"code":"unsupported","message":"No models"}}'; exit 1; fi\nif [ "$1 $2" = 'agent launch' ]; then echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_1"}}}'; exit; fi\nif [ "$1" = terminal ]; then echo '{"ok":true,"result":{}}'; exit; fi\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\necho '{"ok":true,"result":{}}'\n`, { mode: 0o755 })
+
+  // The clipboard of the person who runs this stays as it is.
+  const bin = join(process.env.DEMO_ROOT!, 'bin')
+  mkdirSync(bin, { recursive: true })
+  for (const name of ['pbcopy', 'wl-copy']) writeFileSync(join(bin, name), `#!/bin/sh\ncat > '${process.env.DEMO_ROOT}/clipboard.txt'\n`, { mode: 0o755 })
+  process.env.PATH = `${bin}:${process.env.PATH}`
 
   const answers: Record<string, (params: any) => any> = {
     'workspace.list': () => ({ workspaces: [workspace, ...results()], truncated: false }),
@@ -66,7 +76,7 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
     'terminal.focus': () => ({ focused: true }),
     'terminal.create': ({ command }) => {
       if (!/ watch /.test(command)) {
-        const child = spawn('/bin/sh', ['-c', `${command} --json`], { cwd: shop, stdio: 'ignore' })
+        const child = spawn('/bin/sh', ['-c', command.replace(/^\S+ \S+/, '$& --json')], { cwd: shop, stdio: 'ignore' })
         children.add(child)
         child.on('close', () => children.delete(child))
       }
@@ -104,11 +114,13 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
     log: (line: string) => logs.push(line)
   }
 
-  const shim = `<script>
+  // Orca shows a panel only the pictures that are inside its code.
+  const shim = `<meta http-equiv="Content-Security-Policy" content="img-src data:"><script>
     const listeners = {}
     new EventSource('/events').onmessage = ({ data }) => { const m = JSON.parse(data); (listeners[m.event] ?? []).forEach((f) => f(m.payload)) }
     const post = async (path, body) => (await fetch(path, { method: 'POST', body: JSON.stringify(body ?? null) })).json()
-    window.orca = { settings: {
+    navigator.clipboard.writeText = () => Promise.reject(new Error('Not in the harness'))
+    window.orca = { files: { saveAs: async ({ suggestedName, data }) => (window.saved = { suggestedName, size: data.length }, { status: 'saved' }) }, settings: {
       get: async (key) => (await post('/settings', { key })).value,
       set: (key, value) => post('/settings', { key, value }),
       onDidChange: (f) => { (listeners['@settings'] ??= []).push(f) }
@@ -121,7 +133,8 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
       } } }
     document.documentElement.className = new URLSearchParams(location.search).get('theme') ?? 'light'
   </script><style>
-    :root.dark { --orca-background:#141414; --orca-foreground:#ededed; --orca-muted:#202020; --orca-muted-foreground:#9a9a9a; --orca-border:#2f2f2f; --orca-input:#3a3a3a; --orca-accent:#262626; --orca-accent-foreground:#fff; --orca-destructive:#f87171 }
+    /* Plain and muted text are the same, as in some themes of Orca. */
+    :root.dark { --orca-background:#141414; --orca-foreground:#ededed; --orca-muted:#202020; --orca-muted-foreground:#ededed; --orca-border:#2f2f2f; --orca-input:#3a3a3a; --orca-accent:#262626; --orca-accent-foreground:#fff; --orca-destructive:#f87171 }
   </style>`
 
   const server = createServer(async (request, response) => {
@@ -176,6 +189,7 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   worker.default(orca)
 
   self.url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`
+  self.kill = () => children.forEach((child) => child.kill('SIGKILL'))
   self.close = async () => {
     worker.deactivate()
     for (const page of pages) page.end()

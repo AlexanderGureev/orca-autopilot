@@ -15,6 +15,13 @@ function span(ms: number, hour: string, minute: string, less: string): string {
   return [hours && `${hours} ${hour}`, minutes % 60 && `${minutes % 60} ${minute}`].filter(Boolean).join(' ')
 }
 
+/** How long a finished step took. */
+function took(ms: number, hour: string, minute: string, second: string): string {
+  const seconds = Math.floor(ms / 1000)
+  if (seconds < 1) return `<1 ${second}`
+  return seconds < 60 ? `${seconds} ${second}` : span(ms, hour, minute, '')
+}
+
 /** Today by the time, yesterday by the word, older by the date. */
 function when(at: number, locale: string, now = Date.now()): string {
   const day = (time: number) => new Date(time).setHours(0, 0, 0, 0)
@@ -43,8 +50,17 @@ const en = {
   failed: 'failed',
   commit: 'commit',
   returns: (count: number) => `returned${count > 1 ? ` ×${count}` : ''}`,
-  marks: { done: 'done', run: 'running', ask: 'needs an answer', fail: 'failed', wait: 'waiting', cancel: 'cancelled' },
+  merging: 'merge',
+  owner: 'you',
+  skipped: 'skipped',
+  partsOf: (ready: number, total: number) => `${ready} of ${total}`,
+  allParts: (count: number) => `Show all ${count}`,
+  fewParts: 'Show fewer',
+  moreNow: (count: number) => `+${count}`,
+  total: (time: string) => `total ${time}`,
+  marks: { done: 'done', run: 'running', ask: 'needs an answer', fail: 'failed', wait: 'waiting', cancel: 'cancelled', skip: 'skipped' },
   span: (ms: number) => span(ms, 'h', 'min', 'under a minute'),
+  took: (ms: number) => took(ms, 'h', 'min', 's'),
   files: (count: number) => `${count} ${count === 1 ? 'file' : 'files'}`,
 
   start: 'Start',
@@ -57,6 +73,17 @@ const en = {
   reject: 'Reject',
   discuss: 'Discuss',
   explain: 'Look into it',
+  again: 'Run again',
+  confirmAgain: (step: string) => `Run the step ${step} again? Its costs and effects may repeat.`,
+  copy: 'Copy the run for an agent',
+  copyStep: 'Copy the step for an agent',
+  copied: 'Copied',
+  outcome: 'Result',
+  returned: 'Returned',
+  save: 'Save as…',
+  noPreview: 'This file has no text to show. Save it to open it in another program.',
+  yes: 'yes',
+  no: 'no',
   askStep: 'Ask about this step',
   chooseAgent: 'Choose an agent',
   byDefault: 'default in Orca',
@@ -76,6 +103,8 @@ const en = {
   previous: 'Previous attempt',
   following: 'Next attempt',
   acts: (count: number) => `${count} ${count === 1 ? 'action' : 'actions'}`,
+  actKinds: { read: 'reads', run: 'commands', edit: 'edits', other: 'other' },
+  actsFailed: (count: number) => `failed ${count}`,
   actsHidden: (count: number) => `${count} earlier`,
   cut: 'The beginning of the log is not shown.',
   silent: 'Nothing here yet.',
@@ -102,6 +131,7 @@ const en = {
 
   screen: 'Graph and sessions',
   add: 'Add tasks',
+  addShort: 'Add',
   runs: 'Runs',
   now: 'Now',
   earlier: 'Earlier',
@@ -134,17 +164,30 @@ const en = {
     diverged: 'The branch has moved on, so the result needs a real merge.',
     no_agent: 'Orca found no installed agent.',
     no_project: 'Orca does not know the project of this folder.',
-    moved: 'The run has changed meanwhile. Check the screen and repeat.'
+    moved: 'The run has changed meanwhile. Check the screen and repeat.',
+    version_conflict: 'The step has changed meanwhile. Check it and repeat.',
+    clipboard: 'The clipboard is not available.',
+    no_file: 'Autopilot no longer keeps this file.'
   } as Record<string, string>,
 
   bar: { asks: 'needs an answer', stopped: 'stopped', of: (ready: number, total: number) => `${ready} of ${total}` },
-  helpAnswer: (text: string) =>
-    `An agent in an Autopilot run asked: “${text}”. Help me choose the answer: explain the options and what follows from them.`,
-  helpPast: 'Go through a finished Autopilot run: what was done, what the reviews sent back and what to look at in the result.',
-  helpStep: (step: string) => `I want to understand the step ${step} of an Autopilot run. Tell me briefly what its agent did and why, then wait for my questions.`,
+  /** What the agent does first. The facts of the run follow. */
+  helpAnswer: 'An agent in an Autopilot run asked a question. Help me choose the answer: explain the options and what follows from them.',
+  helpPast: 'Go through a finished Autopilot run: what was done, what was sent back and what to look at in the result.',
+  helpNow: 'Tell me briefly how this Autopilot run is going: what is done, what works now and whether anything needs my attention.',
+  helpStep: (step: string) => `I want to understand the step ${step} of an Autopilot run. Tell me briefly what it did and why, then wait for my questions.`,
   helpFailure: 'An Autopilot run has stopped. Explain why and suggest what to do next.',
-  helpRules: (read: string) =>
-    `Read this first:\n${read}\n\nDo not answer the question for me and do not control the run. The decision is mine.`
+  brief: {
+    about: (title: string, project: string, branch: string) => `Autopilot run ${title}, project ${project}${branch && `, branch ${branch}`}.`,
+    phase: { queued: 'Not started', running: 'Running', paused: 'Paused', stopped: 'Stopped', done: 'Finished', cancelled: 'Cancelled' },
+    result: (merged: boolean, branch: string, size: string) => `The result is ${merged ? '' : 'not '}merged into ${branch}: ${size}.`,
+    conflict: 'a merge conflict was resolved',
+    step: (name: string, task: string) => `This is about the step “${name}” of the task ${task}.`,
+    question: (task: string) => `The task ${task} waits for my answer. The question:`,
+    failure: (step: string, task: string) => `The step ${step} of the task ${task} has failed.`,
+    read: (path: string) => `Folder: ${path}\nTo learn more:`,
+    rules: 'Read status first. Do not control the run and do not answer the questions of its agents for me: the decisions are mine.'
+  }
 }
 
 export type Words = typeof en
@@ -166,8 +209,17 @@ const ru: Words = {
   failed: 'не выполнено',
   commit: 'коммит',
   returns: (count) => `возврат${count > 1 ? ` ×${count}` : ''}`,
-  marks: { done: 'готово', run: 'в работе', ask: 'ждёт ответа', fail: 'не выполнено', wait: 'ожидает', cancel: 'отменено' },
+  merging: 'слияние',
+  owner: 'вы',
+  skipped: 'пропущен',
+  partsOf: (ready, total) => `${ready} из ${total}`,
+  allParts: (count) => `Показать все ${count}`,
+  fewParts: 'Свернуть',
+  moreNow: (count) => `+${count}`,
+  total: (time) => `всего ${time}`,
+  marks: { done: 'готово', run: 'в работе', ask: 'ждёт ответа', fail: 'не выполнено', wait: 'ожидает', cancel: 'отменено', skip: 'пропущено' },
   span: (ms) => span(ms, 'ч', 'мин', 'меньше минуты'),
+  took: (ms) => took(ms, 'ч', 'мин', 'с'),
   files: (count) => {
     const tail = count % 100
     const last = count % 10
@@ -185,6 +237,17 @@ const ru: Words = {
   reject: 'Отклонить',
   discuss: 'Обсудить',
   explain: 'Разобраться',
+  again: 'Повторить',
+  confirmAgain: (step) => `Повторить шаг ${step}? Расходы и внешние действия могут повториться.`,
+  copy: 'Скопировать запуск для агента',
+  copyStep: 'Скопировать шаг для агента',
+  copied: 'Скопировано',
+  outcome: 'Результат',
+  returned: 'Вернул',
+  save: 'Сохранить как…',
+  noPreview: 'В этом файле нет текста для показа. Сохраните его и откройте в другой программе.',
+  yes: 'да',
+  no: 'нет',
   askStep: 'Спросить о шаге',
   chooseAgent: 'Выбрать агента',
   byDefault: 'по умолчанию в Orca',
@@ -208,6 +271,8 @@ const ru: Words = {
     const last = count % 10
     return `${count} ${tail > 10 && tail < 15 ? 'действий' : last === 1 ? 'действие' : last > 1 && last < 5 ? 'действия' : 'действий'}`
   },
+  actKinds: { read: 'чтение', run: 'команды', edit: 'правки', other: 'прочее' },
+  actsFailed: (count) => `с ошибкой ${count}`,
   actsHidden: (count) => `и ещё ${count} раньше`,
   cut: 'Начало журнала не показано.',
   silent: 'Здесь пока ничего нет.',
@@ -234,6 +299,7 @@ const ru: Words = {
 
   screen: 'Граф и сессии',
   add: 'Добавить задачи',
+  addShort: 'Добавить',
   runs: 'Запуски',
   now: 'Сейчас',
   earlier: 'Раньше',
@@ -266,17 +332,29 @@ const ru: Words = {
     diverged: 'Ветка ушла вперёд, без слияния результат не влить.',
     no_agent: 'Orca не нашла установленных агентов.',
     no_project: 'Orca не знает проект этой папки.',
-    moved: 'Запуск за это время сменился. Проверьте экран и повторите.'
+    moved: 'Запуск за это время сменился. Проверьте экран и повторите.',
+    version_conflict: 'Шаг за это время изменился. Проверьте его и повторите.',
+    clipboard: 'Буфер обмена недоступен.',
+    no_file: 'Autopilot больше не хранит этот файл.'
   },
 
   bar: { asks: 'нужен ответ', stopped: 'остановлено', of: (ready, total) => `${ready} из ${total}` },
-  helpAnswer: (text) =>
-    `Агент в запуске Autopilot задал вопрос: «${text}». Помоги мне выбрать ответ: объясни варианты и последствия.`,
+  helpAnswer: 'Агент в запуске Autopilot задал вопрос. Помоги мне выбрать ответ: объясни варианты и последствия.',
   helpPast: 'Разбери завершённый запуск Autopilot: что сделано, что возвращали на доработку и на что обратить внимание в результате.',
-  helpStep: (step) => `Хочу разобраться в шаге ${step} запуска Autopilot. Кратко расскажи, что сделал его агент и почему, и жди моих вопросов.`,
+  helpNow: 'Кратко расскажи, как идёт этот запуск Autopilot: что готово, что сейчас в работе и требуется ли что-то от меня.',
+  helpStep: (step) => `Хочу разобраться в шаге ${step} запуска Autopilot. Кратко расскажи, что он сделал и почему, и жди моих вопросов.`,
   helpFailure: 'Запуск Autopilot остановился. Объясни причину и предложи, что сделать дальше.',
-  helpRules: (read) =>
-    `Сначала прочитай:\n${read}\n\nНе отвечай на вопрос за меня и не управляй запуском. Решение принимаю я.`
+  brief: {
+    about: (title, project, branch) => `Запуск Autopilot ${title}, проект ${project}${branch && `, ветка ${branch}`}.`,
+    phase: { queued: 'Не запущен', running: 'Работает', paused: 'На паузе', stopped: 'Остановлен', done: 'Завершён', cancelled: 'Отменён' },
+    result: (merged, branch, size) => `Результат ${merged ? 'влит' : 'не влит'} в ${branch}: ${size}.`,
+    conflict: 'был конфликт слияния',
+    step: (name, task) => `Речь о шаге «${name}» задачи ${task}.`,
+    question: (task) => `Задача ${task} ждёт моего ответа. Вопрос:`,
+    failure: (step, task) => `Шаг ${step} задачи ${task} не выполнен.`,
+    read: (path) => `Папка: ${path}\nПодробности:`,
+    rules: 'Сначала прочитай status. Не управляй запуском и не отвечай за меня на вопросы его агентов: решения принимаю я.'
+  }
 }
 
 /** The saved choice, or the language of Orca. */

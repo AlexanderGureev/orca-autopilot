@@ -1,5 +1,7 @@
 // What the panel and the worker say to each other. Both sides include this file.
-export type Mark = 'done' | 'run' | 'ask' | 'fail' | 'wait' | 'cancel'
+export type Mark = 'done' | 'run' | 'ask' | 'fail' | 'wait' | 'cancel' | 'skip'
+/** Who does a step. merge is an agent that resolves a conflict, commit stands for the Git steps. */
+export type Kind = 'agent' | 'program' | 'owner' | 'merge' | 'commit'
 
 export interface Task {
   id: string
@@ -7,40 +9,89 @@ export interface Task {
   key: string
   name: string
   mark: Mark
-  /** Keys of the unfinished tasks this one waits for. */
+  /** The unfinished tasks this one waits for. */
   after: string[]
+  /** The agents that have worked on it, in order. */
+  agents: string[]
+  /** An agent had to resolve a merge conflict. */
+  conflict?: boolean
+  /** Its first start while something works, or the whole time. */
+  since?: number
+  ms?: number
+  /** The step that works now, and how many more do. */
+  now?: { kind: Kind; name: string; who: string; more: number }
 }
 
 export interface StepRow {
   id: string
-  /** Empty for the row that stands for the Git steps of the commit. */
+  kind: Kind
+  /** Empty for the rows of a commit. */
   name: string
+  /** The agent or the program. */
   who: string
   mark: Mark
   lane: number
   /** Indexes of the rows this one follows. */
   from: number[]
+  /** The start of the attempt that works, and the time of the ones before it. */
   since?: number
-  /** The step whose log this row opens. Missing until the step has started. */
+  before?: number
+  /** The time of all attempts once none works. */
+  ms?: number
+  /** The key of its log. Missing until there is something to read. */
   log?: string
   said?: string
   returns: number
+  /** The items of a foreach. */
+  parts?: Part[]
+  ready?: number
+}
+
+export interface Part {
+  id: string
+  /** The value of the item, or its number. */
+  name: string
+  mark: Mark
+  since?: number
+  ms?: number
+  log?: string
+}
+
+/** A value to read or a file to open. `sha` is missing for files that Autopilot does not keep. */
+export interface Output {
+  name: string
+  text?: string
+  json?: boolean
+  file?: string
+  sha?: string
 }
 
 export type Entry =
   | { kind: 'message'; text: string }
   | { kind: 'output'; text: string }
-  | { kind: 'acts'; items: { name: string; ok?: boolean }[]; count: number }
+  | { kind: 'acts'; items: { name: string; ok?: boolean; times?: number }[]; count: number; hidden: number; failed: number; kinds: Record<Act, number> }
   | { kind: 'notice'; code: string; text: string }
+
+export type Act = 'read' | 'run' | 'edit' | 'other'
 
 /** The log of one step while it is open. */
 export interface Session {
   node: string
   task: string
   name: string
+  kind: Kind
   who: string
   mark: Mark
+  /** Of the attempt on screen. */
   since?: number
+  ms?: number
+  model?: string
+  effort?: string
+  /** The command line of a program. */
+  command?: string
+  /** What the program said at the end, and what the step returned. */
+  message?: string
+  outputs: Output[]
   /** Counted from zero. */
   attempt: number
   attempts: number
@@ -103,10 +154,11 @@ export interface Run {
   finishedAt?: number
   durationMs?: number
   tasks: Task[]
-  open?: { task: string; steps: StepRow[] }
+  open?: { task: string; steps: StepRow[]; outputs: Output[] }
   question?: Question
   moreQuestions: number
-  failure?: { task: string; step: string; reason: string }
+  /** `again` is how Autopilot lets the step run once more, if it does. */
+  failure?: { task: string; node: string; step: string; reason: string; again?: 'resume' | 'retry' }
   result?: Result
 }
 
@@ -186,6 +238,14 @@ declare module 'orca' {
     'agents.choose': { input: { id: string }; output: Agents }
     'agents.tuning': { input: { agent: string }; output: Tuning }
     'agents.tune': { input: { agent: string; model?: string; effort?: string }; output: Tuning }
+    /** Asks for the terms of a retry. Autopilot gives a token when an agent has to start again. */
+    'run.offer': { input: Target & { node: string }; output: { token?: string } | Failure }
+    'run.again': { input: Target & { node: string; token?: string }; output: Reply }
+    /** The facts about the run and the commands to read more, for a conversation with any agent. */
+    'run.brief': { input: Target & { node?: string }; output: { text: string } | Failure }
+    'clipboard.write': { input: { text: string }; output: Reply }
+    /** A piece of a result file in base64. */
+    'file.read': { input: Target & { sha: string; from: number }; output: { data: string; size: number } | Failure }
     'result.review': { input: Target; output: Reply }
     'result.merge': { input: Target; output: Reply }
     'result.tidy': { input: Target; output: Reply }

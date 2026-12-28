@@ -22,14 +22,14 @@
       {
         "id": "autopilot",
         "title": "Autopilot",
-        "icon": "activity",
+        "icon": "package",
         "entry": "src/panel.html"
       }
     ],
     "statusBarItems": [
       {
         "id": "run",
-        "icon": "activity",
+        "icon": "package",
         "text": "Autopilot",
         "command": "open"
       }

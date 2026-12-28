@@ -4,10 +4,13 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ApError, call, follow, type Stream } from './ap.ts'
-import type { Definitions } from './view.ts'
+import { newStory, type Story, tell } from './story.ts'
 
 const NEAR_MS = 3_000
 const FAR_MS = 30_000
+// A driver takes a moment to start, and the person who started it is looking.
+const SOON_MS = 400
+const START_MS = 10_000
 const READERS = 4
 
 export interface Run {
@@ -16,7 +19,8 @@ export interface Run {
   row: any
   summary?: any
   problem?: ApError
-  definitions: Definitions
+  story: Story
+  reading?: Promise<void>
   stream?: Stream
   merged?: { key: string; value: boolean }
 }
@@ -33,6 +37,8 @@ export interface Project {
   picked?: string
   problem?: ApError
   checking?: boolean
+  /** A driver was started and has not shown itself until then. */
+  expected?: number
   timer?: ReturnType<typeof setTimeout>
 }
 
@@ -99,7 +105,7 @@ export class Follower {
       const { runs } = await call(this.command, project.path, ['history'])
       const before = project.runs
       project.runs = new Map(runs.map((row: any) => {
-        const run = before.get(row.runId) ?? { id: row.runId, row, definitions: {} }
+        const run = before.get(row.runId) ?? { id: row.runId, row, story: newStory() }
         run.row = row
         return [run.id, run]
       }))
@@ -160,21 +166,26 @@ export class Follower {
   private schedule(project: Project): void {
     clearTimeout(project.timer)
     if (this.stopped || this.projects.get(project.id) !== project) return
-    project.timer = setTimeout(() => void this.check(project), this.watched(project) ? NEAR_MS : FAR_MS)
+    if (project.expected && (Date.now() > project.expected || shown(project)?.summary?.live)) project.expected = undefined
+    project.timer = setTimeout(() => void this.check(project), project.expected ? SOON_MS : this.watched(project) ? NEAR_MS : FAR_MS)
   }
 
-  /** Reads the plans of the run until every operation is known. */
-  definitions(project: Project, run: Run, operations: string[]): Promise<Definitions> {
-    const missing = () => operations.some((one) => !run.definitions[one])
-    if (!missing()) return Promise.resolve(run.definitions)
-    return new Promise((done) => {
-      const stream = follow(this.command, project.path, ['events', '--run', run.id], ({ event }) => {
-        Object.assign(run.definitions, event?.plan?.definitions)
-        if (missing()) return
-        stream.stop()
-        done(run.definitions)
-      }, () => done(run.definitions))
-    })
+  /** Reads what the event log has gained since the last time. */
+  async story(project: Project, run: Run): Promise<Story> {
+    while (run.reading || run.story.cursor < run.summary.cursor) {
+      const from = run.story.cursor
+      run.reading ??= new Promise<void>((done) => {
+        follow(this.command, project.path, ['events', '--run', run.id, '--since', String(from)], (record) => tell(run.story, record), done)
+      }).finally(() => (run.reading = undefined))
+      await run.reading
+      if (run.story.cursor === from) break
+    }
+    return run.story
+  }
+
+  /** Looks more often until the driver that was just started works. */
+  expect(project: Project): void {
+    project.expected = Date.now() + START_MS
   }
 
   private forget(project: Project): void {

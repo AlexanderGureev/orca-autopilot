@@ -1,4 +1,5 @@
 // The Git side of a result: where it is merged, what stops a merge and the workspace opened for review.
+import { open } from 'node:fs/promises'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ApError } from './ap.ts'
 import { exec, orcaCli } from './cli.ts'
@@ -105,4 +106,18 @@ export async function tidy(orca: OrcaWorkerApi, project: Project, run: Run): Pro
   if (!one) return
   if (!(await spent(project, one))) throw new ApError('changed', one.path)
   await orcaCli('worktree', 'rm', '--worktree', one.id, '--delete-branch')
+}
+
+const PIECE = 96 * 1024
+
+/** A piece of a file that Autopilot keeps. The panel cannot read files itself. */
+export async function readFile(path: string, from: number): Promise<{ data: string; size: number }> {
+  const file = await open(path)
+  try {
+    const { size } = await file.stat()
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(PIECE), 0, PIECE, from)
+    return { data: buffer.subarray(0, bytesRead).toString('base64'), size }
+  } finally {
+    await file.close()
+  }
 }

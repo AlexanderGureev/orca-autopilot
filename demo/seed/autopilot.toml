@@ -44,3 +44,35 @@ kind = "agent"
 executor = "codex"
 description = "Check the draft"
 instruction = "Demo. Check the draft."
+
+[integration]
+resolve = "shop.resolve@1"
+
+[operations."shop.resolve@1"]
+kind = "agent"
+executor = "codex"
+description = "Keep both changes of a merge conflict"
+instruction = "Demo. Keep the lines of both changes."
+
+[operations."shop.suppliers@1"]
+kind = "external"
+argv = ["/usr/bin/perl", "bin/prices", "suppliers"]
+outputs.suppliers = { type = "array", items = { type = "string" }, maxItems = 20, uniqueItems = true }
+
+[operations."shop.price@1"]
+kind = "external"
+argv = ["/usr/bin/perl", "bin/prices", "price"]
+inputs.supplier = { type = "string" }
+outputs.line = { type = "string" }
+
+[operations."shop.prices@1"]
+kind = "external"
+argv = ["/usr/bin/perl", "bin/prices", "report"]
+inputs.lines = { type = "array", items = { type = "string" } }
+outputs.best = { type = "string" }
+outputs.cheap = { type = "boolean" }
+outputs.report = { type = "string", format = "artifact" }
+
+[operations."shop.order@1"]
+kind = "external"
+argv = ["/usr/bin/perl", "bin/prices", "order"]

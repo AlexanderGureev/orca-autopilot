@@ -1,0 +1,25 @@
+version = 1
+description = "Ask every supplier for a price, compare them and order when one is low enough"
+
+[[nodes]]
+id = "suppliers"
+uses = "shop.suppliers@1"
+
+[[nodes]]
+id = "price"
+uses = "shop.price@1"
+foreach = { from = "suppliers.suppliers", as = "supplier" }
+
+[[nodes]]
+id = "report"
+uses = "shop.prices@1"
+inputs.lines = { from = "price.line" }
+
+[[nodes]]
+id = "order"
+uses = "shop.order@1"
+when = { from = "report.cheap", eq = true }
+
+[outputs]
+best = { from = "report.best" }
+report = { from = "report.report" }

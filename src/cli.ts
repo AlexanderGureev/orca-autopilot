@@ -1,6 +1,6 @@
 // Orca's own command line. It lists the installed agents and starts them the way a new tab does, and
 // it deletes workspaces: the plugin API has none of that.
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { ApError } from './ap.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -18,6 +18,27 @@ export async function orcaCli(...args: string[]): Promise<any> {
   const { ok, result, error } = JSON.parse(reply.stdout)
   if (ok === false) throw new ApError(error?.code ?? 'orca', error?.message ?? 'Orca refused')
   return result
+}
+
+const CLIPBOARDS: Partial<Record<NodeJS.Platform, string[][]>> = {
+  darwin: [['pbcopy']],
+  linux: [['wl-copy'], ['xclip', '-selection', 'clipboard'], ['xsel', '-ib']]
+}
+
+/** For a panel that the browser does not let write. Orca has no call for it. */
+export async function toClipboard(text: string): Promise<void> {
+  for (const [program, ...args] of CLIPBOARDS[process.platform] ?? []) {
+    const ok = await new Promise<boolean>((done) => {
+      // pbcopy reads its input in the encoding of the locale, and Orca may start without one.
+      const child = spawn(program!, args, { stdio: ['pipe', 'ignore', 'ignore'], env: { ...process.env, LC_CTYPE: 'UTF-8' } })
+      child.on('error', () => done(false))
+      child.on('close', (code) => done(code === 0))
+      child.stdin.on('error', () => {})
+      child.stdin.end(text)
+    })
+    if (ok) return
+  }
+  throw new Error('No clipboard program')
 }
 
 /** The model and the effort by agent, with the names they had when the person picked them. */

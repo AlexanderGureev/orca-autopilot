@@ -67,7 +67,7 @@ test('shows the queue of the focused branch and starts it in a terminal', async 
 
   assert.equal(view.run.id, run)
   assert.deepEqual(view.others, [{ id: 'w3', name: 'docs' }])
-  assert.deepEqual(view.run.tasks, [{ id: 'J1', key: '010', name: 'export', mark: 'wait', after: [] }])
+  assert.deepEqual(view.run.tasks, [{ id: 'J1', key: '010', name: 'export', mark: 'wait', after: [], agents: [] }])
 
   assert.deepEqual(await worker.request('run.start', { project: 'w1', run }), { ok: true })
   // Orca's default agent until the person picks another. A pick of the default is not saved.

@@ -1,5 +1,5 @@
 // Walks the demo queue through the panel the way a person does and saves a picture of each state.
-//   node dev/tour.mts queue|question|return|accept|approval|history|session|settings|failure|missing
+//   node dev/tour.mts queue|question|return|accept|approval|history|session|settings|failure|missing|flow|conflict|killed
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -17,11 +17,12 @@ const shots = join(root, 'dev/shots')
 mkdirSync(shots, { recursive: true })
 Object.assign(process.env, {
   DEMO_ROOT: join('/tmp/orca-autopilot-tour', `${route}-${locale}`),
-  DEMO_PACE: /^(question|queue|session)$/.test(route) ? '0.4' : '0.12',
+  DEMO_PACE: /^(question|queue|session|flow)$/.test(route) ? '0.4' : '0.12',
   ...(route === 'failure' && { DEMO_FAIL: 'impl' }),
   ...(route === 'missing' && { AP: '/nowhere/ap' })
 })
-const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], settings: ['013'], queue: ['010', '011', '012', '013', '014'] }[route]!
+const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], settings: ['013'], flow: ['013'], conflict: ['016', '017'], killed: ['013'], queue: ['010', '011', '012', '013', '014'] }[route]!
+rmSync(process.env.DEMO_ROOT!, { recursive: true, force: true })
 execFileSync(join(root, 'demo/reset'), ['--force', ...tasks])
 
 const { start } = await import('./harness.mts')
@@ -29,17 +30,29 @@ const harness = await start()
 const browser = await chromium.launch({
   executablePath: process.env.CHROME ?? join(homedir(), 'Library/Caches/ms-playwright/chromium_headless_shell-1260/chrome-headless-shell-mac-arm64/chrome-headless-shell')
 })
-const page: Page = await browser.newPage({ viewport: { width: 340, height: 600 }, deviceScaleFactor: 2 })
+const page: Page = await browser.newPage({ viewport: { width: Number(process.env.WIDTH ?? 340), height: 600 }, deviceScaleFactor: 2 })
 const errors: string[] = []
 page.on('pageerror', (error) => errors.push(error.message))
 page.on('console', (line) => line.type() === 'error' && errors.push(line.text()))
 
 const began = Date.now()
 const say = (text: string) => console.log(`${route} ${((Date.now() - began) / 1000).toFixed(1)}s  ${text}`)
+/** Icons that have left their row or lie on each other. */
+const misplaced = () => page.evaluate(() => {
+  const box = (one: Element) => one.getBoundingClientRect()
+  return [...document.querySelectorAll('.step, .part, .task')].flatMap((row) => {
+    const icons = [...row.querySelectorAll('.mark, .glyph, .agent')].filter((one) => box(one).width)
+    const out = icons.filter((one) => box(one).left < box(row).left || box(one).top < box(row).top || box(one).bottom > box(row).bottom)
+    const over = icons.filter((one, i) => icons.slice(0, i).some((two) =>
+      box(one).left < box(two).right && box(two).left < box(one).right && box(one).top < box(two).bottom && box(two).top < box(one).bottom))
+    return [...out, ...over].map(() => row.textContent)
+  })
+})
 const shot = async (name: string) => {
+  expect(`icons in place on ${name}`, await misplaced(), [])
   for (const theme of ['light', 'dark']) {
     await page.evaluate((one) => (document.documentElement.className = one), theme)
-    await page.screenshot({ path: join(shots, `${route}-${name}-${locale}-${theme}.png`) })
+    await page.screenshot({ path: join(shots, `${route}-${name}-${locale}${process.env.WIDTH ? `-${process.env.WIDTH}` : ''}-${theme}.png`) })
   }
   say(`${name}  ·  ${harness.bar?.text ?? 'no status item'}`)
 }
@@ -78,7 +91,7 @@ const routes: Record<string, () => Promise<void>> = {
     await press(`${words.discuss}: Codex`)
     await page.locator('[data-act=discuss]:enabled').waitFor()
     const cli = readFileSync(join(process.env.DEMO_ROOT!, 'cli.log'), 'utf8')
-    expect('launch', /^agent launch --agent codex --worktree shop --prompt .*Import CSV only[^]* --focus --json$/m.test(cli), true)
+    expect('launch', /^agent launch --agent codex --worktree shop --prompt [^]*Import CSV only[^]* --focus --json$/m.test(cli), true)
     await press(words.answer)
     await draft.waitFor({ state: 'detached' })
 
@@ -122,7 +135,7 @@ const routes: Record<string, () => Promise<void>> = {
     await wait(words.notices.rejected!)
     await shot('attempt')
     await press(words.toQueue)
-    await page.locator('[data-node="J1/verify"]').click()
+    await page.locator('[data-node="J1/"]').click()
     await wait('The check passed')
     await shot('verify')
   },
@@ -187,7 +200,7 @@ const routes: Record<string, () => Promise<void>> = {
     await page.getByText(words.tidy).waitFor({ state: 'detached' })
     expect('folder', existsSync(join(process.env.DEMO_ROOT!, 'result-010')), false)
 
-    await press(words.add)
+    await press(words.addShort)
     await page.locator('[data-pick="015"]').check()
     await page.locator('[data-pick="014"]').check()
     await shot('add')
@@ -274,7 +287,89 @@ const routes: Record<string, () => Promise<void>> = {
     await press(words.start)
     await wait(words.stepFailed('impl'))
     await wait(words.phase.stopped)
+    await wait('Could not find the schema')
     await shot('stopped')
+
+    // A retry has terms, so it takes a second press. Autopilot checks the version the person saw.
+    await press(words.again)
+    await wait(words.confirmAgain('impl'))
+    await shot('again')
+    writeFileSync(join(process.env.DEMO_ROOT!, 'home/fail'), '')
+    await press(words.again)
+    await wait(words.checked)
+    const { params } = harness.calls.filter((one) => one.method === 'terminal.create').at(-1)!
+    expect('retry', / retry --run \S+ --confirm [0-9a-f]{64} -- J1\/impl$/.test(params.command), true)
+  },
+
+  // Programs, a foreach over what one of them returned, a skipped step and a file to read.
+  async flow() {
+    const shop = join(process.env.DEMO_ROOT!, 'shop')
+    await run(join(root, 'demo/ap'), ['cancel', '--json'], { cwd: shop }).catch(() => {})
+    const flow = run(join(root, 'demo/ap'), ['run', '--workflow', 'prices', '--json'], { cwd: shop })
+    await wait(new RegExp(words.partsOf(0, 8).replace('0', '[1-7]')), 30_000)
+    await shot('running')
+    await flow
+    await wait(words.finished)
+    expect('steps', await steps(), ['suppliers', 'price', 'report', 'order'])
+    await wait(words.skipped)
+    await shot('done')
+    expect('folded', await page.getByText('Larch').count(), 0)
+    await press(words.allParts(8))
+    await page.locator('[data-node="price/3"]').click()
+    await wait('Asking Elm')
+    await wait(/bin\/prices price/)
+    await shot('part')
+    await page.keyboard.press('Escape')
+
+    await press('prices.md')
+    await page.getByRole('cell', { name: 'Birch' }).waitFor()
+    await shot('file')
+    await press(words.save)
+    expect('saved', await page.evaluate(() => (window as any).saved.suggestedName), 'prices.md')
+    await page.keyboard.press('Escape')
+
+    await press(words.copy)
+    await page.getByRole('button', { name: words.copied }).waitFor()
+    await shot('copied')
+    const text = readFileSync(join(process.env.DEMO_ROOT!, 'clipboard.txt'), 'utf8')
+    expect('brief', [/ap status --run \S+$/m.test(text), text.includes(words.brief.rules)], [true, true])
+  },
+
+  async conflict() {
+    await press(words.start)
+    await page.locator('.task .now').first().waitFor()
+    await shot('running')
+    await wait(words.checked, 40_000)
+    const open = async (task: string) => {
+      const row = page.locator(`[data-task=${task}]`)
+      if ((await row.getAttribute('aria-expanded')) !== 'true') await row.click()
+      await page.locator(`[data-task=${task}][aria-expanded=true]`).waitFor()
+      await page.locator(`[data-node="${task}/impl"]`).waitFor()
+      return steps()
+    }
+    // Either task may come second and meet the conflict.
+    const all = [await open('J1'), await open('J2')]
+    const plain = ['impl', 'architecture', 'review', words.commit]
+    const merged = ['impl', 'architecture', 'review', words.merging, words.commit]
+    expect('steps', all.toSorted((a, b) => a.length - b.length), [plain, merged])
+    const second = all[1]!.length > all[0]!.length ? 'J2' : 'J1'
+    await open(second)
+    // The conflict is not a remark to the author.
+    expect('returns', await page.getByText(words.returns(1)).count(), 0)
+    await shot('done')
+    await page.locator('[data-node$="#resolver"]').click()
+    await wait('Keeping both')
+    await shot('log')
+  },
+
+  // Nothing runs without a driver, whatever it left behind.
+  async killed() {
+    await press(words.start)
+    await page.locator('.said').first().waitFor()
+    harness.kill()
+    await wait(words.phase.stopped)
+    await shot('stopped')
+    expect('clocks', await page.locator('[data-since]').count(), 0)
   },
 
   async settings() {

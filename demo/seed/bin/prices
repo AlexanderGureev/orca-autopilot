@@ -1,0 +1,34 @@
+#!/usr/bin/perl
+# The programs of the prices workflow. They call no network, the suppliers and prices are made up.
+use strict;
+use warnings;
+use JSON::PP;
+
+my $request = decode_json(do { local $/; <STDIN> });
+my $in = $request->{inputs};
+my $pace = do { open my $file, '<', "$ENV{HOME}/pace"; ($file && <$file>) || 1 };
+my %prices = (Alder => 118, Birch => 96, Cedar => 121, Elm => 104, Fir => 99, Hazel => 130, Larch => 97, Maple => 112);
+
+sub rest { select undef, undef, undef, $_[0] * $pace }
+sub reply { print encode_json({status => 'completed', message => $_[0], outputs => $_[1] // {}}); exit }
+
+my $step = shift;
+if ($step eq 'suppliers') {
+    rest(3);
+    reply('Found ' . keys(%prices) . ' suppliers.', {suppliers => [sort keys %prices]});
+}
+if ($step eq 'price') {
+    print STDERR "Asking $in->{supplier}\n";
+    rest($in->{supplier} eq 'Elm' ? 9 : 3);
+    reply("$in->{supplier}: $prices{$in->{supplier}} EUR", {line => "$in->{supplier} | $prices{$in->{supplier}}"});
+}
+if ($step eq 'report') {
+    my @rows = sort { ($a =~ /(\d+)/)[0] <=> ($b =~ /(\d+)/)[0] } @{$in->{lines}};
+    open my $out, '>', "$request->{artifactDir}/prices.md" or die $!;
+    print $out "# Prices\n\n| Supplier | EUR |\n|---|---|\n", map { "| $_ |\n" } @rows;
+    close $out or die $!;
+    my ($best, $price) = $rows[0] =~ /(\w+) \| (\d+)/;
+    reply("The best price is $price EUR.", {best => "**$best** offers $price EUR.", report => 'prices.md', cheap => $price < 90 ? JSON::PP::true : JSON::PP::false});
+}
+reply('Ordered.') if $step eq 'order';
+die "Unknown step\n";

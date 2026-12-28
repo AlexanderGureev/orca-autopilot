@@ -1,7 +1,10 @@
-// The log of one step: what its agent said and did. Reading it does not touch the agent's session.
+// The log of one step: what its agent said and did, or what its program printed. Reading it does
+// not touch the agent's session.
 import { call, follow, type Stream } from './ap.ts'
-import type { Entry, Session } from './protocol.ts'
+import { working } from './graph.ts'
+import type { Act, Entry, Session } from './protocol.ts'
 import type { Project, Run } from './runs.ts'
+import { type Attempt } from './story.ts'
 
 const LINES = 600
 const TEXT = 16_000
@@ -20,69 +23,75 @@ interface Line {
 
 export class SessionLog {
   readonly run: string
-  readonly node: string
+  /** The key of the log in the graph. */
+  readonly key: string
   /** The attempt on screen, counted from zero. The last one without it. */
   attempt?: number
   private lines: Line[] = []
-  private live?: { id: string; lines: Line[]; stream: Stream }
+  private live?: { id: string; stream: Stream }
   private read = ''
   private changed: () => void
 
-  constructor(run: string, node: string, changed: () => void) {
+  constructor(run: string, key: string, changed: () => void) {
     this.run = run
-    this.node = node
+    this.key = key
     this.changed = changed
   }
 
-  /** Follows the working attempt, and reads the finished ones again after each engine decision. */
-  async sync(command: string, project: Project, run: Run): Promise<void> {
-    const active = run.summary.executors.find((e: any) => e.nodeId === this.node && e.executor.kind !== 'git')?.attemptId
-    if (this.live && this.live.id !== active) this.stop()
-    if (active && !this.live) {
-      const lines: Line[] = []
-      const args = ['logs', '--run', run.id, '--attempt', active, '--tail', String(LINES), '--follow']
+  /** Follows a working attempt and reads a finished one once. */
+  async sync(command: string, project: Project, run: Run, attempts: Attempt[]): Promise<void> {
+    const { id } = attempts[this.index(attempts)]!
+    const active = working(run.summary).has(id)
+    if (this.live && (this.live.id !== id || !active)) this.stop()
+    const args = ['logs', '--run', run.id, '--attempt', id, '--tail', String(LINES)]
+    if (active) {
+      if (this.live) return
+      const lines: Line[] = (this.lines = [])
+      this.read = ''
       this.live = {
-        id: active,
-        lines,
-        stream: follow(command, project.path, args, (line) => {
+        id,
+        stream: follow(command, project.path, [...args, '--follow'], (line) => {
           lines.push(line)
           if (lines.length > LINES) lines.shift()
           this.changed()
         }, () => {})
       }
+    } else if (this.read !== id) {
+      this.lines = await call(command, project.path, args)
+      this.read = id
     }
-
-    const key = active ?? `idle:${run.summary.cursor}`
-    if (this.read === key) return
-    this.lines = await call(command, project.path, ['logs', this.node, '--run', run.id, '--tail', String(LINES)])
-    this.read = key
   }
 
-  view(about: Pick<Session, 'task' | 'name' | 'who' | 'mark' | 'since'>): Session {
-    const attempts = new Map<string, Line[]>()
-    // The Git phases around an agent have nothing to say.
-    for (const line of this.lines) {
-      if (line.status === 'notApplicable') continue
-      attempts.set(line.attemptId, [...(attempts.get(line.attemptId) ?? []), line])
-    }
-    if (this.live) attempts.set(this.live.id, this.live.lines)
-
-    const last = Math.max(0, attempts.size - 1)
-    const attempt = Math.min(this.attempt ?? last, last)
-    const lines = [...attempts.values()][attempt] ?? []
-    const live = !!this.live && attempt === last
-    const all = entries(lines)
+  view(attempts: Attempt[], about: Pick<Session, 'task' | 'name' | 'kind' | 'who' | 'mark' | 'outputs'>): Session {
+    const index = this.index(attempts)
+    const one = attempts[index]!
+    const live = this.live?.id === one.id
+    const all = entries(this.lines.filter((line) => line.status !== 'notApplicable'))
     const kept = fit(all)
+    // The exit code of a command says nothing that the mark does not.
+    const message = live || /^exit \d+$/.test(one.message ?? '') ? undefined : one.message?.trim()
+    const said = message && (all.some((entry) => 'text' in entry && entry.text.includes(message.slice(0, TEXT)))
+      || about.outputs.some((output) => output.text?.trim() === message))
     return {
-      node: this.node,
+      node: this.key,
       ...about,
-      since: live ? about.since : undefined,
-      attempt,
-      attempts: attempts.size,
+      since: live ? one.start : undefined,
+      ms: one.end === undefined ? undefined : one.end - one.start,
+      model: one.model,
+      effort: one.effort,
+      command: one.argv?.map((part) => (/\s/.test(part) ? `'${part}'` : part)).join(' ').slice(0, 300),
+      message: said ? undefined : message?.slice(0, TEXT),
+      attempt: index,
+      attempts: attempts.length,
       live,
-      cut: lines.length >= LINES || kept.length < all.length,
-      entries: kept
+      cut: this.lines.length >= LINES || kept.length < all.length,
+      // What a step returned speaks for a program that printed nothing.
+      entries: message || about.outputs.length ? kept.filter((entry) => !(entry.kind === 'notice' && entry.code === 'empty')) : kept
     }
+  }
+
+  index(attempts: Attempt[]): number {
+    return Math.min(this.attempt ?? attempts.length - 1, attempts.length - 1)
   }
 
   stop(): void {
@@ -90,6 +99,13 @@ export class SessionLog {
     this.live = undefined
   }
 }
+
+const KINDS: [Act, RegExp][] = [
+  ['run', /^(\$|bash|shell|exec|run|command|terminal)/i],
+  ['edit', /^(edit|write|multiedit|notebookedit|create|apply|patch|replace|str_replace|delete|move)/i],
+  ['read', /^(read|view|open|cat|grep|glob|search|find|list|ls|fetch|web)/i]
+]
+const kindOf = (name: string): Act => KINDS.find(([, words]) => words.test(name))?.[0] ?? 'other'
 
 /** Joins calls that follow each other into one entry, and the output of a program into another. */
 export function entries(lines: Line[]): Entry[] {
@@ -111,14 +127,24 @@ export function entries(lines: Line[]): Entry[] {
       const act = { name: line.split('\n')[0]!.slice(0, 200), ok: kind === 'result' ? success ?? true : undefined }
       if (callId !== undefined) calls.set(callId, act)
       if (last?.kind === 'acts') last.items.push(act)
-      else all.push({ kind: 'acts', items: [act], count: 0 })
+      else all.push({ kind: 'acts', items: [act], count: 0, hidden: 0, failed: 0, kinds: { read: 0, run: 0, edit: 0, other: 0 } })
     } else all.push({ kind: 'notice', code: status ?? kind, text: line.split('\n')[0]! })
   }
 
   for (const entry of all) {
     if (entry.kind !== 'acts') continue
     entry.count = entry.items.length
-    entry.items = entry.items.slice(-ACTS)
+    entry.failed = entry.items.filter((item) => item.ok === false).length
+    for (const { name } of entry.items) entry.kinds[kindOf(name)]++
+    // Some agents name only the tool, and the same word sixty times over says nothing.
+    const rows: typeof entry.items = []
+    for (const item of entry.items) {
+      const last = rows.at(-1)
+      if (last && last.name === item.name && last.ok === item.ok) last.times = (last.times ?? 1) + 1
+      else rows.push(item)
+    }
+    entry.items = rows.slice(-ACTS)
+    entry.hidden = rows.slice(0, -ACTS).reduce((sum, item) => sum + (item.times ?? 1), 0)
   }
   return all
 }

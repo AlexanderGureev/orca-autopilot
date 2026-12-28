@@ -2,13 +2,15 @@
 // run state of its own: a restart reads everything again from ap.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ApError, call, follow, resolve, type Stream } from './ap.ts'
-import { AgentChoice, orcaCli } from './cli.ts'
+import { brief } from './brief.ts'
+import { AgentChoice, orcaCli, toClipboard } from './cli.ts'
+import { graph, type Graph } from './graph.ts'
 import type { Failure, Item, Question, Reply, Row, Run as RunView, Session, Target, View } from './protocol.ts'
-import { folder, isMerged, merge, obstacle, openFolder, spent, tidy, tips } from './results.ts'
+import { folder, isMerged, merge, obstacle, openFolder, readFile, spent, tidy, tips } from './results.ts'
 import { asks, current, Follower, type Project, type Run, short, shown } from './runs.ts'
 import { SessionLog } from './sessions.ts'
 import { language, speak } from './text.ts'
-import { activeTask, hasResult, question, row, run as viewOf, steps, taskTitle, title } from './view.ts'
+import { activeTask, hasResult, outputs, question, row, run as viewOf, taskName, taskOutputs, taskTitle, title } from './view.ts'
 
 const HOLD_MS = 100_000
 const HOLD_GAP_MS = 2_000
@@ -44,6 +46,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let answeredId: string | undefined
   let session: SessionLog | undefined
   let details: { job: string; cursor: number; data: any } | undefined
+  let failed: { step: string; reason: string; again?: 'resume' | 'retry' } | undefined
+  let shape: Graph = { rows: [], logs: new Map() }
   let posted = ''
   let busy = false
   let again = false
@@ -146,26 +150,59 @@ export default function activate(orca: OrcaWorkerApi): void {
             : undefined)))
       : undefined
     if (!run?.summary) return { kind: run ? 'reading' : 'empty', ...base, rows }
-    const shape = await shapeOf(project, run, at)
+    const now = await shapeOf(project, run, at)
     return {
-      kind: 'run', ...base, rows, picked: run !== current(project), run: shape, session: await sessionOf(project, run, shape)
+      kind: 'run', ...base, rows, picked: run !== current(project), run: now, session: await sessionOf(project, run, now)
     }
   }
 
-  async function sessionOf(project: Project, run: Run, shape: RunView): Promise<Session | undefined> {
+  const partOf = (key: string) => {
+    for (const row of shape.rows) {
+      if (row.log === key) return { row, name: row.name, mark: row.mark }
+      const part = row.parts?.find((one) => one.log === key)
+      if (part) return { row, name: `${row.name} · ${part.name}`, mark: part.mark }
+    }
+    return undefined
+  }
+
+  async function sessionOf(project: Project, run: Run, view: RunView): Promise<Session | undefined> {
     const open = session
     if (open?.run !== run.id) return undefined
-    const row = shape.open?.steps.find((step) => step.log === open.node)
-    if (!row) return undefined
-    await open.sync(ap, project, run)
-    const task = shape.tasks.find((one) => one.id === shape.open!.task)!
-    return open.view({
+    const found = partOf(open.key)
+    const attempts = shape.logs.get(open.key)
+    if (!found || !attempts) return undefined
+    await open.sync(ap, project, run, attempts)
+    const one = attempts[open.index(attempts)]!
+    const task = view.tasks.find((each) => each.id === view.open!.task)!
+    const { row } = found
+    // Files of a step are named by the operation, and Autopilot keeps those the task returned.
+    const kept = new Map<string, string>()
+    for (const [name, { format }] of Object.entries(run.story.definitions[one.uses]?.outputs ?? {})) {
+      const sha = details!.data.nodes[one.node]?.state.outputs?.[name]?.artifact
+      if (format === 'artifact' || sha) kept.set(name, (run.summary.artifacts ?? []).some((file: any) => file.sha256 === sha) ? sha : '')
+    }
+    return open.view(attempts, {
       task: [task.key, task.name].filter(Boolean).join(' '),
-      name: row.name,
-      who: row.who,
-      mark: row.mark,
-      since: row.since
+      name: found.name,
+      kind: row.kind,
+      who: row.kind === 'commit' ? '' : one.who || row.who,
+      mark: found.mark,
+      outputs: row.kind === 'commit' || row.kind === 'merge' ? [] : outputs(one.outputs ?? {}, kept)
     })
+  }
+
+  /** Why the run has stopped and whether Autopilot lets the step run again. */
+  async function failureOf(project: Project, run: Run): Promise<typeof failed> {
+    const node = run.summary.attention.find((one: any) => one.kind === 'failed')?.nodeId
+    if (!node || run.row.closed) return undefined
+    const step = `${run.id}/${node}/${run.summary.cursor}/${run.summary.live}`
+    if (failed?.step === step) return failed
+    const { result, nextRead, nextStep } = await call(ap, project.path, ['inspect', '--run', run.id, '--', node])
+    return {
+      step,
+      reason: String(result?.reason ?? ''),
+      again: nextRead?.[0] === 'retry' ? 'retry' : nextStep?.[0] === 'resume' && !run.summary.live ? 'resume' : undefined
+    }
   }
 
   async function shapeOf(project: Project, run: Run, at: Map<string, string>): Promise<RunView> {
@@ -189,18 +226,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       }
     }
-    const nodes = job && details ? Object.values<any>(details.data.nodes) : []
-    const plan = await runs.definitions(project, run, nodes.map((node) => node.operation))
+    const story = await runs.story(project, run)
     const said = new Map([...voices.values()].filter((v) => v.text).map((v) => [v.node, v.text!]))
+    shape = job && details ? graph(job, details.data.nodes, summary, story, said) : { rows: [], logs: new Map() }
+    failed = await failureOf(project, run).catch((error) => (log('failure', error), undefined))
 
     const merged = hasResult(summary) && (await isMerged(project, run, at))
     const extra = merged ? await folder(orca, project, run) : undefined
     return viewOf(summary, {
+      story,
       question: asked?.question,
+      failure: failed,
       merged,
       folder: extra && ((await spent(project, extra)) ? 'clean' : 'changed'),
       obstacle: hasResult(summary) && !merged ? await obstacle(project, run, at) : undefined,
-      open: job && details ? { task: job, steps: steps(job, details.data, summary, plan, said) } : undefined
+      open: job && details ? { task: job, steps: shape.rows, outputs: taskOutputs(details.data, summary) } : undefined
     })
   }
 
@@ -289,6 +329,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   // The driver lives in an Orca terminal, so neither a plugin reload nor the panel can end it.
   async function drive(project: Project, run: Run, args: string[]): Promise<void> {
     drivers.set(run.id, await terminal(project, args))
+    runs.expect(project)
   }
 
   async function terminal(project: Project, args: string[]): Promise<string> {
@@ -383,7 +424,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const project = aimed(target)
     const run = project && shown(project)
     if (!run?.summary || project !== inFocus()) return moved()
-    if (session?.run !== run.id || session.node !== node) {
+    if (session?.run !== run.id || session.key !== node) {
       closeSession()
       session = new SessionLog(run.id, node, () => void refresh())
     }
@@ -413,22 +454,65 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('run.start', (target) => act(target, (project, run) => drive(project, run, ['run'])))
   orca.panels.handle('run.screen', (target) => act(target, screen))
 
+  orca.panels.handle('run.offer', async ({ node, ...target }) => {
+    const project = aimed(target)
+    const run = project && shown(project)
+    if (!run?.summary) return moved()
+    try {
+      if (failed?.again !== 'retry') return {}
+      const { confirmation } = await call(ap, project!.path, ['retry', '--run', run.id, '--', node])
+      return { token: confirmation }
+    } catch (error) {
+      return failure(error)
+    }
+  })
+  orca.panels.handle('run.again', ({ node, token, ...target }) =>
+    act(target, async (project, run) => {
+      if (!token) return drive(project, run, ['resume', '--run', run.id])
+      const args = ['retry', '--run', run.id, '--confirm', token]
+      if (run.summary.live) await call(ap, project.path, [...args, '--', node])
+      else await drive(project, run, [...args, '--', node])
+    }))
+
+  async function briefOf(project: Project, run: Run, key?: string): Promise<string> {
+    const now = await shapeOf(project, run, hasResult(run.summary) ? await tips(project) : new Map())
+    const step = key === undefined ? undefined : partOf(key)
+    return brief({
+      words, ap: quoted(ap), quoted, project: project.name, path: project.path, branch: project.branch, run: now,
+      step: step && { name: step.name || words[step.row.kind === 'merge' ? 'merging' : 'commit'], task: taskName(run.summary.jobs.find((one: any) => one.jobId === now.open!.task)), node: shape.logs.get(key!)!.at(-1)!.node }
+    })
+  }
+  orca.panels.handle('run.brief', async ({ node, ...target }) => {
+    const project = aimed(target)
+    const run = project && shown(project)
+    if (!run?.summary) return moved()
+    try {
+      return { text: await briefOf(project!, run, node) }
+    } catch (error) {
+      return failure(error)
+    }
+  })
+  orca.panels.handle('clipboard.write', async ({ text }) => {
+    try {
+      await toClipboard(text)
+      return done
+    } catch (error) {
+      log('clipboard', error)
+      return refuse('clipboard', 'No clipboard program')
+    }
+  })
+
   orca.panels.handle('run.discuss', ({ node, ...target }) =>
     act(target, async (project, run) => {
-      const command = quoted(ap)
-      const step = node ?? (run.row.closed ? undefined : run.summary.attention[0]?.nodeId)
-      const read = [
-        node && `${command} logs ${quoted(node)} --run ${run.id} --tail 200`,
-        asked && !node && `${command} show ${quoted(asked.id)} --run ${run.id}`,
-        step && `${command} inspect ${quoted(step)} --run ${run.id}`,
-        `${command} status --run ${run.id}`
-      ].filter(Boolean).map((line) => `- ${line}`).join('\n')
-      const task = node ? words.helpStep(node) : asked ? words.helpAnswer(asked.question.text) : run.row.closed ? words.helpPast : words.helpFailure
+      const facts = await briefOf(project, run, node)
+      const step = node === undefined ? undefined : partOf(node)
+      const task = step ? words.helpStep(step.name || words[step.row.kind === 'merge' ? 'merging' : 'commit'])
+        : asked ? words.helpAnswer : run.row.closed ? words.helpPast : failed ? words.helpFailure : words.helpNow
       const { chosen: agent } = await agents.list()
       if (!agent) throw new ApError('no_agent', 'Orca found no installed agent')
       // The way a new agent tab opens: a chat or a terminal, as the person set in Orca.
       await orcaCli('agent', 'launch', '--agent', agent, ...(await agents.flags(agent)), '--worktree', project.id,
-        '--prompt', `${task}\n\n${words.helpRules(read)}`, '--focus')
+        '--prompt', `${task}\n\n${facts}`, '--focus')
     }))
 
   orca.panels.handle('agents.get', async () => plain(await agents.list()))
@@ -444,6 +528,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     }))
   orca.panels.handle('result.merge', (target) => act(target, merge))
   orca.panels.handle('result.tidy', (target) => act(target, (project, run) => tidy(orca, project, run)))
+
+  orca.panels.handle('file.read', async ({ sha, from, ...target }) => {
+    const project = aimed(target)
+    const file = project && shown(project)?.summary?.artifacts?.find((one: any) => one.sha256 === sha)
+    if (!file) return moved()
+    try {
+      return await readFile(file.path, from)
+    } catch (error) {
+      return refuse('no_file', error instanceof Error ? error.message : String(error))
+    }
+  })
 
   orca.panels.handle('queue.items', async (target) => {
     const project = aimed(target)
@@ -470,7 +565,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const { plan, change } = await call(ap, project.path, add(keys, '--dry-run'))
       const known = new Set(change.before.jobs.map((job: any) => job.jobId))
       const added = plan.queue.jobs.filter((job: any) => !known.has(job.jobId))
-      return { added: added.map((job: any) => Object.values(taskTitle(job)).join(' ')) }
+      return { added: added.map((job: any) => taskName(job)) }
     } catch (error) {
       return failure(error)
     }

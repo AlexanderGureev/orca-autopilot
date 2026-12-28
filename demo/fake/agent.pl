@@ -100,12 +100,26 @@ my %plans = (
     'import-clients' => ['Looking at how the customer list works now.', 'Building the CSV import.'],
     'dark-theme'     => ['Moving the colours to variables.', 'Adding the theme switch.'],
     'order-search'   => ['Adding a search by number and customer name.', 'Checking the search on a long list.'],
+    'order-status'   => ['Adding a status column to the order table.', 'Checking the statuses.'],
+    'order-tags'     => ['Adding a tags column to the order table.', 'Checking the tags.'],
     'order-notes'    => ['Adding a note field to the order card.', 'Checking that the note is saved.'],
 );
 
 if (setting('fail') eq $step) {
     say_line('The schema of the order table is missing.');
     reply({status => 'failed', message => 'Could not find the schema of the order table.'});
+}
+
+# Tasks 016 and 017 change the same line, so the second one meets a conflict.
+if ($step eq 'candidate') {
+    say_line('Both changes add a column to the order table. Keeping both.');
+    use_tool('Read', 'src/orders.txt');
+    rest(4);
+    open my $in, '<:encoding(UTF-8)', 'src/orders.txt' or die $!;
+    my %columns = map { $_ => 1 } grep { !/^(<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|)/ } map { chomp; $_ } <$in>;
+    put('src/orders.txt', join('', map { "$_\n" } sort keys %columns));
+    use_tool('Edit', 'src/orders.txt');
+    reply({status => 'completed', outputs => {}, message => 'The table keeps both columns.'});
 }
 
 if ($step eq 'impl') {
@@ -127,6 +141,7 @@ if ($step eq 'impl') {
                message => question_text()});
     }
     say_line(exists $q->{answer} ? 'Got the answer, going on with the import.' : $plan->[1]);
+    put('src/orders.txt', "Order table: $name\n") if $name =~ /^order-(status|tags)$/;
     put("src/$name.txt", "Done: $name\n" . (exists $q->{answer} ? "Decision: $q->{answer}\n" : ''));
     use_tool('Edit', "src/$name.txt");
     use_tool('Bash', 'demo-verify', 1);
