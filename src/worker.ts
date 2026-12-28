@@ -2,7 +2,7 @@
 // run state of its own: a restart reads everything again from ap.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ApError, call, follow, resolve, type Stream } from './ap.ts'
-import { agents, orcaCli } from './cli.ts'
+import { AgentChoice, orcaCli } from './cli.ts'
 import type { Failure, Item, Question, Reply, Row, Run as RunView, Session, Target, View } from './protocol.ts'
 import { folder, isMerged, merge, obstacle, openFolder, spent, tidy, tips } from './results.ts'
 import { asks, current, Follower, type Project, type Run, short, shown } from './runs.ts'
@@ -51,6 +51,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const runs = new Follower(orca, () => void refresh(), (project) =>
     project.id !== focused || !holds ? undefined : listing ? 'list' : 'run')
+  const agents = new AgentChoice(orca.settings)
   const inFocus = () => (focused ? runs.projects.get(focused) : undefined)
   const log = (what: string, error: unknown) =>
     orca.log(`${what}: ${error instanceof Error ? error.message : String(error)}`)
@@ -423,20 +424,17 @@ export default function activate(orca: OrcaWorkerApi): void {
         `${command} status --run ${run.id}`
       ].filter(Boolean).map((line) => `- ${line}`).join('\n')
       const task = node ? words.helpStep(node) : asked ? words.helpAnswer(asked.question.text) : run.row.closed ? words.helpPast : words.helpFailure
-      const { chosen: agent } = await agents(await orca.settings.get('agent'))
+      const { chosen: agent } = await agents.list()
       if (!agent) throw new ApError('no_agent', 'Orca found no installed agent')
       // The way a new agent tab opens: a chat or a terminal, as the person set in Orca.
-      await orcaCli('agent', 'launch', '--agent', agent, '--worktree', project.id,
+      await orcaCli('agent', 'launch', '--agent', agent, ...(await agents.flags(agent)), '--worktree', project.id,
         '--prompt', `${task}\n\n${words.helpRules(read)}`, '--focus')
     }))
 
-  orca.panels.handle('agents.get', async () => agents(await orca.settings.get('agent')))
-  orca.panels.handle('agents.choose', async ({ id }) => {
-    const { list } = await agents(id)
-    // Orca's default agent is not saved, so a change of it in Orca reaches the panel.
-    await orca.settings.set('agent', list.some((one) => one.id === id && !one.byDefault) ? id : '')
-    return agents(await orca.settings.get('agent'))
-  })
+  orca.panels.handle('agents.get', async () => plain(await agents.list()))
+  orca.panels.handle('agents.choose', async ({ id }) => plain(await agents.choose(id)))
+  orca.panels.handle('agents.tuning', async ({ agent }) => plain(await agents.tuning(agent)))
+  orca.panels.handle('agents.tune', async ({ agent, model, effort }) => plain(await agents.tune(agent, model, effort)))
 
   orca.panels.handle('result.review', (target) =>
     act(target, async (project, run) => {

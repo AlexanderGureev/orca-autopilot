@@ -1,5 +1,5 @@
 // Draws the view the worker sends. Autopilot decides what is possible; the panel only offers it.
-import type { Agents, Entry, Item, Mark, Question, Row, Run, Session, StepRow, View } from './protocol.ts'
+import type { Agents, Entry, Item, Mark, Question, Row, Run, Session, StepRow, Tuning, View } from './protocol.ts'
 import { esc, folded } from './markdown.ts'
 import { logo } from './logo.ts'
 import { clock, language, speak } from './text.ts'
@@ -14,6 +14,7 @@ let saved = 'auto'
 let view: View | undefined
 let mode: Mode = { name: 'run' }
 let agents: Agents = { list: [] }
+let tuning: Tuning | undefined
 let choosing = false
 let confirming = false
 let pending = ''
@@ -51,13 +52,26 @@ const changes = ({ files, added, removed }: { files: number; added: number; remo
   `${words.files(files)} <span class="plus">+${added}</span> −${removed}`
 
 const agentRows = () => agents.list.map((one) =>
-  `<button type="button" data-agent="${esc(one.id)}" aria-pressed="${one.id === agents.chosen}"><span>${esc(one.name)}</span>${one.byDefault ? `<small>${words.byDefault}</small>` : ''}</button>`).join('')
+  `<button type="button" data-agent="${esc(one.id)}" aria-pressed="${one.id === agents.chosen}"><span>${esc(one.name)}</span>${one.tuned || one.byDefault ? `<small>${esc(one.tuned ?? words.byDefault)}</small>` : ''}</button>`).join('')
+
+// The effort depends on the model. Without one the levels are those of the model the agent starts with.
+function tuningRows(): string {
+  if (!tuning) return `<p class="group">${words.readingModels}</p>`
+  if (!tuning.models.length) return `<p class="group">${words.noModels}</p>`
+  const model = tuning.models.find((one) => one.id === tuning!.model) ?? tuning.models.find((one) => one.byDefault)
+  const select = (name: 'model' | 'effort', label: string, chosen: string | undefined, options: { id: string; name: string }[]) =>
+    `<label class="tune"><span>${label}</span><select data-tune="${name}"${pending ? ' disabled' : ''}>${
+      [{ id: '', name: words.asInAgent }, ...options].map((one) =>
+        `<option value="${esc(one.id)}"${one.id === (chosen ?? '') ? ' selected' : ''}>${esc(one.name)}</option>`).join('')}</select></label>`
+  return select('model', words.model, tuning.model, tuning.models)
+    + (model?.efforts.length ? select('effort', words.effort, tuning.effort, model.efforts) : '')
+}
 
 function settings(): string {
   const languages = [['auto', words.asInOrca], ['en', 'English'], ['ru', 'Русский']]
   return `<p class="group">${words.language}</p><div class="agents">${languages.map(([id, name]) =>
       `<button type="button" data-language="${id}" aria-pressed="${id === saved}"><span>${name}</span></button>`).join('')}</div>
-    ${agents.list.length ? `<p class="group">${words.agent}</p><div class="agents">${agentRows()}</div><p class="group">${words.agentNote}</p>` : ''}`
+    ${agents.list.length ? `<p class="group">${words.agent}</p><div class="agents">${agentRows()}</div>${tuningRows()}<p class="group">${words.agentNote}</p>` : ''}`
 }
 
 // One button starts the chosen agent, the other opens the choice right under it.
@@ -425,7 +439,8 @@ async function press(name: string): Promise<void> {
       mode = { name: 'settings' }
       draw()
       agents = await request('agents.get').catch(() => agents)
-      return draw()
+      draw()
+      return void readTuning()
     case 'ask':
       mode = { name: 'ask' }
       draw()
@@ -497,6 +512,22 @@ async function pickRun(run: string | null): Promise<void> {
   draw()
 }
 
+async function readTuning(change?: { model?: string; effort?: string }): Promise<void> {
+  const agent = agents.chosen
+  if (!agent) return
+  if (!change) {
+    tuning = undefined
+    draw()
+  }
+  const next = await (change ? request('agents.tune', { agent, ...change }, slow) : request('agents.tuning', { agent }, slow))
+    .catch((): Tuning => ({ agent, models: [] }))
+  // The person may have picked another agent while this one was listing its models.
+  if (agents.chosen !== agent) return
+  tuning = next
+  if (change) agents = await request('agents.get').catch(() => agents)
+  draw()
+}
+
 async function openSession(node: string): Promise<void> {
   mode = { name: 'session' }
   if (view) view.session = undefined
@@ -525,7 +556,10 @@ document.addEventListener('click', (event) => {
   if (pick) void orca.settings.set('language', pick)
   if (agent) {
     choosing = false
-    void request('agents.choose', { id: agent }).then((next) => (agents = next)).finally(draw)
+    void request('agents.choose', { id: agent }).then((next) => {
+      agents = next
+      if (mode.name === 'settings') void readTuning()
+    }).finally(draw)
   }
   if (project) void request('project.open', { id: project })
 })
@@ -537,6 +571,14 @@ document.addEventListener('input', (event) => {
     else mode.picked.delete(target.dataset.pick)
     patch('foot', foot())
   }
+})
+document.addEventListener('change', (event) => {
+  const target = event.target
+  if (!(target instanceof HTMLSelectElement) || !tuning) return
+  const { model, effort } = tuning
+  // Back to the model of the agent also drops the effort: Orca takes no effort without a model.
+  void readTuning(target.dataset.tune === 'effort' ? { model, effort: target.value }
+    : target.value ? { model: target.value, effort } : {})
 })
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && (event.target as HTMLElement).dataset.draft) void press('answer')

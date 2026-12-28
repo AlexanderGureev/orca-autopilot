@@ -129,6 +129,21 @@ const routes: Record<string, () => Promise<void>> = {
 
   // The log of a working step grows on screen and does not lose what the person opened.
   async session() {
+    await wait(words.start)
+    await press(words.settings)
+    await page.locator('[data-agent=codex]').click()
+    const [model, effort] = [page.locator('[data-tune=model]'), page.locator('[data-tune=effort]')]
+    // An effort needs a model, so the default one is filled in. Another model keeps an effort it has.
+    await effort.selectOption('max')
+    await page.locator('[data-tune=model] option[value=gpt-a][selected]').waitFor({ state: 'attached' })
+    await model.selectOption('gpt-b')
+    await page.locator('[data-tune=model] option[value=gpt-b][selected]').waitFor({ state: 'attached' })
+    expect('effort of another model', await effort.inputValue(), '')
+    await effort.selectOption('medium')
+    await wait('GPT B · Medium')
+    await shot('models')
+    await press(words.toQueue)
+
     await press(words.start)
     await page.locator('[data-node="J1/impl"]').click()
     await wait('Moving the colours')
@@ -138,10 +153,10 @@ const routes: Record<string, () => Promise<void>> = {
     expect('actions stay open', await page.locator('.acts details').first().getAttribute('open'), '')
     await wait('Done, the checks pass')
     await shot('done')
-    await press(`${words.askStep}: Claude`)
+    await press(`${words.askStep}: Codex`)
     await page.locator('[data-act=discuss]:enabled').waitFor()
     const cli = readFileSync(join(process.env.DEMO_ROOT!, 'cli.log'), 'utf8')
-    expect('launch', /logs J1\/impl --run/.test(cli), true)
+    expect('launch', /agent launch --agent codex --model gpt-b --effort medium --worktree shop --prompt [^]*logs J1\/impl --run/.test(cli), true)
   },
 
   async accept() {
@@ -270,6 +285,7 @@ const routes: Record<string, () => Promise<void>> = {
     await press('Русский')
     await page.getByRole('heading', { name: ru.settings }).waitFor()
     await page.locator('[data-agent=opencode]').click()
+    await wait(ru.noModels)
     await shot('russian')
     await press(ru.toQueue)
     await wait(ru.start)

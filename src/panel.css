@@ -72,6 +72,13 @@ button.step:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-a
 .agents button::before { content: '' / ''; width: 10px; flex: none; }
 .agents button[aria-pressed='true']::before { content: '✓' / ''; }
 .agents button:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-accent-foreground, #171717); }
+.group + .agents:has(+ .tune), .group + .agents:has(+ .group) { margin-bottom: 10px; }
+.tune { display: flex; align-items: center; gap: 12px; margin: 0 8px 8px; }
+.tune span { width: 62px; flex: none; color: var(--quiet); }
+.tune select {
+  flex: 1; min-width: 0; padding: 6px 8px; font: inherit; color: inherit; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface); text-overflow: ellipsis;
+}
 .agents small { margin-left: auto; color: var(--quiet); font-size: 12px; }
 
 [data-mode='ask'] #list, [data-mode='session'] #list { padding: 4px 8px; }

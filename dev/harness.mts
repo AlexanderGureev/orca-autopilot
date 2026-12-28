@@ -45,8 +45,12 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   const installed = JSON.stringify({ ok: true, result: { agents: [
     { id: 'claude', name: 'Claude', default: true }, { id: 'codex', name: 'Codex', default: false }, { id: 'opencode', name: 'OpenCode', default: false }
   ] } })
+  const levels = (...ids: string[]) => ids.map((value) => ({ value, label: value[0]!.toUpperCase() + value.slice(1) }))
+  const models = JSON.stringify({ ok: true, result: { models: [
+    { id: 'gpt-a', label: 'GPT A', isDefault: true, efforts: levels('low', 'medium', 'max') }, { id: 'gpt-b', label: 'GPT B', efforts: levels('low', 'medium') }
+  ] } })
   process.env.ORCA_CLI_COMMAND = join(shop, '../orca')
-  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\necho "$*" >> '${shop}/../cli.log'\nif [ "$1 $2" = 'agent installed' ]; then echo '${installed}'; exit; fi\nif [ "$1 $2" = 'agent launch' ]; then echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_1"}}}'; exit; fi\nif [ "$1" = terminal ]; then echo '{"ok":true,"result":{}}'; exit; fi\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\necho '{"ok":true,"result":{}}'\n`, { mode: 0o755 })
+  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\necho "$*" >> '${shop}/../cli.log'\nif [ "$1 $2" = 'agent installed' ]; then echo '${installed}'; exit; fi\nif [ "$1 $2" = 'agent models' ]; then [ "$4" = codex ] && echo '${models}' && exit; echo '{"ok":false,"error":{"code":"unsupported","message":"No models"}}'; exit 1; fi\nif [ "$1 $2" = 'agent launch' ]; then echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_1"}}}'; exit; fi\nif [ "$1" = terminal ]; then echo '{"ok":true,"result":{}}'; exit; fi\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\necho '{"ok":true,"result":{}}'\n`, { mode: 0o755 })
 
   const answers: Record<string, (params: any) => any> = {
     'workspace.list': () => ({ workspaces: [workspace, ...results()], truncated: false }),

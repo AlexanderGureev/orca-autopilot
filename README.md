@@ -5,7 +5,7 @@ A sidebar panel for [Autopilot](https://github.com/AlexanderGureev/autopilot): t
 ![The panel while the queue works, when an agent asks and when the result is ready](assets/cover.png)
 
 - See which tasks run, who works on them and what they wait for.
-- Answer a question or approve a version without leaving your tab, or discuss it first with any agent Orca has found..
+- Answer a question or approve a version without leaving your tab, or discuss it first with any agent Orca has found, on the model and effort you pick for it..
 - Open the result as a separate workspace, merge it after a confirmation and delete that workspace. One with edits of yours stays.
 - Open the log of a step to see what its agent says and does, live or afterwards.
 - Look through the earlier runs of the project and find results that are not merged yet.

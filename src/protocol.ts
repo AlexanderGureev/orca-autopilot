@@ -51,8 +51,18 @@ export interface Session {
 }
 
 export interface Agents {
-  list: { id: string; name: string; byDefault: boolean }[]
+  /** `tuned` names the model and the effort the person picked for the agent. */
+  list: { id: string; name: string; byDefault: boolean; tuned?: string }[]
   chosen?: string
+}
+
+/** What an agent starts with. Without a model it uses its own settings. */
+export interface Tuning {
+  agent: string
+  /** Empty when the agent does not list its models. */
+  models: { id: string; name: string; byDefault: boolean; efforts: { id: string; name: string }[] }[]
+  model?: string
+  effort?: string
 }
 
 export interface Question {
@@ -174,6 +184,8 @@ declare module 'orca' {
     'session.close': { output: Reply }
     'agents.get': { output: Agents }
     'agents.choose': { input: { id: string }; output: Agents }
+    'agents.tuning': { input: { agent: string }; output: Tuning }
+    'agents.tune': { input: { agent: string; model?: string; effort?: string }; output: Tuning }
     'result.review': { input: Target; output: Reply }
     'result.merge': { input: Target; output: Reply }
     'result.tidy': { input: Target; output: Reply }

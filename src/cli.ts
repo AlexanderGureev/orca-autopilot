@@ -3,7 +3,8 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { ApError } from './ap.ts'
-import type { Agents } from './protocol.ts'
+import type { OrcaWorkerApi } from 'orca/worker'
+import type { Agents, Tuning } from './protocol.ts'
 
 export const exec = promisify(execFile)
 
@@ -19,10 +20,82 @@ export async function orcaCli(...args: string[]): Promise<any> {
   return result
 }
 
-/** The agents Orca can start here. The saved choice counts while that agent is still among them. */
-export async function agents(saved: unknown): Promise<Agents> {
-  const { agents: found } = await orcaCli('agent', 'installed')
-  const list: Agents['list'] = found.map((one: any) => ({ id: one.id, name: one.name, byDefault: !!one.default }))
-  const chosen = list.find((one) => one.id === saved) ?? list.find((one) => one.byDefault) ?? list[0]
-  return { list, chosen: chosen?.id }
+/** The model and the effort by agent, with the names they had when the person picked them. */
+type Tuned = Record<string, { model: string; effort?: string; name: string }>
+type Settings = Pick<OrcaWorkerApi['settings'], 'get' | 'set'>
+
+const FRESH_MS = 600_000
+
+/** The agent a person discusses a run with. The choice lives in the settings of the plugin. */
+export class AgentChoice {
+  private settings: Settings
+  private models = new Map<string, { at: number; models: Tuning['models'] }>()
+
+  constructor(settings: Settings) {
+    this.settings = settings
+  }
+
+  /** The agents Orca can start here. The saved choice counts while that agent is still among them. */
+  async list(): Promise<Agents> {
+    const [{ agents: found }, saved, tuned] = await Promise.all([
+      orcaCli('agent', 'installed'), this.settings.get('agent'), this.tuned()
+    ])
+    const list: Agents['list'] = found.map((one: any) => ({
+      id: one.id, name: one.name, byDefault: !!one.default, tuned: tuned[one.id]?.name
+    }))
+    const chosen = list.find((one) => one.id === saved) ?? list.find((one) => one.byDefault) ?? list[0]
+    return { list, chosen: chosen?.id }
+  }
+
+  /** Orca's default agent is not saved, so a change of it in Orca reaches the panel. */
+  async choose(id: string): Promise<Agents> {
+    const { list } = await this.list()
+    await this.settings.set('agent', list.some((one) => one.id === id && !one.byDefault) ? id : '')
+    return this.list()
+  }
+
+  /** The saved model and effort, as far as the agent still offers them. */
+  async tuning(agent: string): Promise<Tuning> {
+    const [models, tuned] = await Promise.all([this.modelsOf(agent), this.tuned()])
+    const model = models.find((one) => one.id === tuned[agent]?.model)
+    const effort = model?.efforts.find((one) => one.id === tuned[agent]?.effort)
+    return { agent, models, model: model?.id, effort: effort?.id }
+  }
+
+  async tune(agent: string, modelId?: string, effortId?: string): Promise<Tuning> {
+    const models = await this.modelsOf(agent)
+    // Orca takes an effort only together with a model.
+    const model = models.find((one) => one.id === modelId) ?? (effortId ? models.find((one) => one.byDefault) : undefined)
+    const effort = model?.efforts.find((one) => one.id === effortId)
+    const { [agent]: _, ...others } = await this.tuned()
+    const name = [model?.name, effort?.name].filter(Boolean).join(' · ')
+    await this.settings.set('tuned', model ? { ...others, [agent]: { model: model.id, ...(effort && { effort: effort.id }), name } } : others)
+    return this.tuning(agent)
+  }
+
+  /** The flags of a launch. */
+  async flags(agent: string): Promise<string[]> {
+    if (!(await this.tuned())[agent]) return []
+    const { model, effort } = await this.tuning(agent)
+    return [...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : [])]
+  }
+
+  private async tuned(): Promise<Tuned> {
+    return ((await this.settings.get('tuned')) ?? {}) as Tuned
+  }
+
+  private async modelsOf(agent: string): Promise<Tuning['models']> {
+    const known = this.models.get(agent)
+    if (known && Date.now() - known.at < FRESH_MS) return known.models
+    // Not every agent can list its models.
+    const { models: found } = await orcaCli('agent', 'models', '--agent', agent).catch(() => ({ models: [] }))
+    const models = (found ?? []).map((one: any) => ({
+      id: one.id,
+      name: one.label ?? one.id,
+      byDefault: !!one.isDefault,
+      efforts: (one.efforts ?? []).map((effort: any) => ({ id: effort.value, name: effort.label ?? effort.value }))
+    }))
+    if (models.length) this.models.set(agent, { at: Date.now(), models })
+    return models
+  }
 }
