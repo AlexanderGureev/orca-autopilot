@@ -1,5 +1,5 @@
 // Walks the demo queue through the panel the way a person does and saves a picture of each state.
-//   node dev/tour.mts queue|question|return|accept|approval|history|session|settings|failure|missing|flow|conflict|killed
+//   node dev/tour.mts queue|question|return|accept|approval|history|session|settings|failure|missing|flow|conflict|killed|readme
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -17,11 +17,12 @@ const shots = join(root, 'dev/shots')
 mkdirSync(shots, { recursive: true })
 Object.assign(process.env, {
   DEMO_ROOT: join('/tmp/orca-autopilot-tour', `${route}-${locale}`),
-  DEMO_PACE: /^(question|queue|session|flow)$/.test(route) ? '0.4' : '0.12',
+  DEMO_PACE: /^(question|queue|session|flow|readme)$/.test(route) ? '0.4' : '0.12',
   ...(route === 'failure' && { DEMO_FAIL: 'impl' }),
+  ...(route === 'readme' && { DEMO_LANG: locale }),
   ...(route === 'missing' && { AP: '/nowhere/ap' })
 })
-const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], settings: ['013'], flow: ['013'], conflict: ['016', '017'], killed: ['013'], queue: ['010', '011', '012', '013', '014'] }[route]!
+const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], settings: ['013'], flow: ['013'], conflict: ['016', '017'], killed: ['013'], queue: ['010', '011', '012', '013', '014'], readme: ['010', '011', '012', '013', '014'] }[route]!
 rmSync(process.env.DEMO_ROOT!, { recursive: true, force: true })
 execFileSync(join(root, 'demo/reset'), ['--force', ...tasks])
 
@@ -102,7 +103,7 @@ const routes: Record<string, () => Promise<void>> = {
     await shot('paused')
     await press(words.resume)
     await page.getByText(words.phase.paused).waitFor({ state: 'detached' })
-    await wait(words.checked)
+    await wait(words.checked, 40_000)
     await shot('done')
   },
 
@@ -412,6 +413,37 @@ const routes: Record<string, () => Promise<void>> = {
     await page.locator('[data-agent=opencode][aria-pressed=true]').waitFor()
     await press(ru.asInOrca)
     await page.getByRole('heading', { name: words.settings }).waitFor()
+  },
+
+  // The picture for the README of Autopilot: one queue at work, with a question and with its result.
+  async readme() {
+    await page.setViewportSize({ width: 340, height: 570 })
+    await page.evaluate(() => (document.documentElement.className = 'dark'))
+    const pictures: string[] = []
+    // What has just finished still jumps for a moment, and the end of a run for two seconds.
+    const take = async (calm = 700) => {
+      await page.mouse.move(1, 300)
+      await page.waitForTimeout(calm)
+      pictures.push((await page.screenshot()).toString('base64'))
+    }
+    await press(words.start)
+    await page.locator('.alert').click()
+    const draft = page.getByLabel(words.yourAnswer)
+    await draft.fill(locale === 'ru' ? 'Только CSV.' : 'CSV only.')
+    await draft.blur()
+    await take()
+    await press(words.answer)
+    await draft.waitFor({ state: 'detached' })
+    await page.locator('[data-node="J2/impl"].run', { hasText: words.returns(1) }).waitFor({ timeout: 40_000 })
+    await take()
+    await wait(words.checked, 60_000)
+    await take(2_200)
+
+    const [asked, works, done] = pictures
+    const sheet = await browser.newPage({ viewport: { width: 1052, height: 570 }, deviceScaleFactor: 2 })
+    await sheet.setContent(`<style>body { margin: 0; display: flex; gap: 16px } img { box-sizing: border-box; width: 340px; border: 1px solid #3a3a3a; border-radius: 12px }</style>${
+      [works, asked, done].map((one) => `<img src="data:image/png;base64,${one}">`).join('')}`)
+    await sheet.screenshot({ path: join(shots, `readme-${locale}.png`), omitBackground: true })
   },
 
   async missing() {

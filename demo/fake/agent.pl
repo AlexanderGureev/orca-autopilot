@@ -29,10 +29,16 @@ my ($session) = grep { defined } map { $ARGV[$_] =~ /^(?:--)?resume$/ ? $ARGV[$_
 $session //= "demo-$q->{runId}-$q->{attemptId}" =~ tr{/:}{--}r;
 $| = 1;
 
+my %ru = setting('lang') ne 'ru' ? () : (
+    'Going through the scenarios of the spec.' => 'Прохожу сценарии из спеки.',
+    'Checking the module boundaries.' => 'Проверяю границы модулей.',
+    'Fixing the remark: the range now includes its last day.' => 'Исправляю замечание: теперь период включает последний день.',
+);
+
 sub emit { print encode_json($_[0]), "\n" or die $! }
 sub rest { select undef, undef, undef, $_[0] * $pace }
 sub say_line {
-    my ($text) = @_;
+    my $text = $ru{$_[0]} // $_[0];
     emit($codex ? {type => 'item.completed', item => {type => 'agent_message', text => $text}}
                 : {type => 'assistant', message => {content => [{type => 'text', text => $text}]}});
 }
@@ -53,6 +59,16 @@ sub put {
     close $out or die $!;
 }
 sub question_text {
+    return <<'RU' if %ru;
+Загружать только CSV или ещё Excel?
+
+1. **Только CSV** (рекомендую). Без новой зависимости, а экспорт уже пишет те же колонки.
+2. **CSV и Excel.** Клиенты получат оба формата, но в проект придётся добавить `xlsx`.
+
+## Что я выяснил
+
+В списке клиентов 4 колонки: имя, телефон, почта и заметка. Экспорт из задачи 010 пишет их в том же порядке.
+RU
     return <<'TEXT';
 Import CSV only, or Excel too?
 
