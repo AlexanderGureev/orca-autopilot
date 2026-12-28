@@ -69,3 +69,44 @@ test('shows the queue of the focused branch and starts it in a terminal', async 
   assert.deepEqual(worker.logs, [])
   await worker.deactivate()
 })
+
+test('opens the changes of a result in the workspace it already has', async () => {
+  const sha = 'a953e16'.padEnd(40, '0')
+  const path = project({
+    history: { runs: [{ runId: run, closed: true, branch: 'refs/heads/main' }] },
+    status: { ...status, state: 'succeeded', gitResult: { resultSha: sha, baseSha: 'b', sourceBranch: 'refs/heads/main', complete: true } }
+  })
+  const ap = join(path, 'ap')
+  writeFileSync(ap, '#!/bin/sh\ncat "$PWD/$1.json"\n')
+  chmodSync(ap, 0o755)
+
+  const row = { kind: 'worktree', project: 'shop', projectId: 'p1', hostId: 'local' }
+  const host = mockHost({
+    settings: { command: ap },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'shop', terminals: [] },
+      'workspace.list': {
+        workspaces: [
+          { ...row, id: 'w1', name: 'shop', path, branch: 'main' },
+          { ...row, id: 'w2', name: 'result', path: '/nowhere', branch: 'autopilot-a953e16' }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true },
+      'commands.run': { ran: true }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  let reply: any
+  for (let i = 0; i < 100 && !reply?.ok; i++) {
+    reply = await worker.request('result.review', { project: 'w1', run })
+    await new Promise((next) => setTimeout(next, 20))
+  }
+
+  assert.deepEqual(reply, { ok: true })
+  assert.equal(host.callsOf('workspace.create').length, 0)
+  const acts = host.calls.filter((one) => /^(workspace\.open|commands\.run)$/.test(one.method))
+  assert.deepEqual(acts.map((one) => one.params), [{ workspaceId: 'w2' }, { action: 'sidebar.sourceControl.toggle' }])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

@@ -437,22 +437,32 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }))
 
+  // The result gets a workspace of its own, on a branch that starts at the source branch. There Orca's
+  // Source Control lists the whole result as committed on the branch.
+  async function resultWorkspace(project: Project, { resultSha, sourceBranch }: any): Promise<string> {
+    if (!project.projectId) throw new ApError('no_project', 'Orca does not know the project of this folder')
+    const name = `autopilot-${resultSha.slice(0, 7)}`
+    const list = async () => (await orca.host.call('workspace.list')).workspaces
+    const known = (await list()).find((one) => one.projectId === project.projectId && short(one.branch) === name)
+    if (known) return known.id
+
+    const { workspaceId } = await orca.host.call('workspace.create', {
+      projectId: project.projectId,
+      name,
+      baseBranch: short(sourceBranch),
+      setup: 'skip'
+    })
+    const created = (await list()).find((one) => one.id === workspaceId)
+    if (!created) throw new ApError('no_workspace', 'Orca did not list the new workspace')
+    await git(created.path, 'merge', '--ff-only', resultSha)
+    return workspaceId
+  }
+
   orca.panels.handle('result.review', (target) =>
     act(target, async (project, summary) => {
-      const { resultSha, sourceBranch } = summary.gitResult
-      if (!project.projectId) throw new ApError('no_project', 'Orca does not know the project of this folder')
-      // The new branch starts at the source branch, so Orca shows the whole result as its changes.
-      const { workspaceId } = await orca.host.call('workspace.create', {
-        projectId: project.projectId,
-        name: `autopilot-${resultSha.slice(0, 7)}`,
-        baseBranch: short(sourceBranch),
-        setup: 'skip'
-      })
-      const { workspaces } = await orca.host.call('workspace.list')
-      const created = workspaces.find((one) => one.id === workspaceId)
-      if (!created) throw new ApError('no_workspace', 'Orca did not list the new workspace')
-      await git(created.path, 'merge', '--ff-only', resultSha)
+      const workspaceId = await resultWorkspace(project, summary.gitResult)
       await orca.host.call('workspace.open', { workspaceId })
+      await orca.host.call('commands.run', { action: 'sidebar.sourceControl.toggle' })
     }))
 
   orca.panels.handle('result.merge', (target) =>
