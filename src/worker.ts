@@ -7,7 +7,7 @@ import type { Failure, Item, Question, Reply, Row, Run as RunView, Session, Targ
 import { folder, isMerged, merge, obstacle, openFolder, spent, tidy, tips } from './results.ts'
 import { asks, current, Follower, type Project, type Run, short, shown } from './runs.ts'
 import { SessionLog } from './sessions.ts'
-import { speak } from './text.ts'
+import { language, speak } from './text.ts'
 import { activeTask, hasResult, question, row, run as viewOf, steps, taskTitle, title } from './view.ts'
 
 const HOLD_MS = 100_000
@@ -30,7 +30,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   const screens = new Map<string, string>()
   const voices = new Map<string, { node: string; stream: Stream; text?: string }>()
   let ap = resolve('')
-  let words = speak(Intl.DateTimeFormat().resolvedOptions().locale)
+  let orcaLocale = Intl.DateTimeFormat().resolvedOptions().locale
+  let words = speak(orcaLocale)
   let focused: string | undefined
   let focusName = ''
   let focusBranch = ''
@@ -75,6 +76,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   function closeSession(): void {
     session?.stop()
     session = undefined
+  }
+
+  async function readLanguage(): Promise<void> {
+    words = speak(language(await orca.settings.get('language'), orcaLocale))
+    bar()
   }
 
   // ---- what the panel shows
@@ -315,10 +321,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   orca.panels.handle('view.get', async ({ locale }) => {
-    words = speak(locale)
+    orcaLocale = locale
+    await readLanguage()
     listing = false
     closeSession()
-    bar()
     return plain(await view())
   })
   orca.panels.handle('panel.hold', async (_input, { signal }) => {
@@ -499,9 +505,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.events.on('workspace.changed', ({ context }) => focus(context))
   const settings = orca.settings.onDidChange(({ key }) => {
     if (key === 'command') void start()
+    if (key === 'language') void readLanguage()
   })
 
   async function start(): Promise<void> {
+    await readLanguage()
     ap = resolve(String((await orca.settings.get('command')) ?? ''))
     runs.command = ap
     runs.clear()

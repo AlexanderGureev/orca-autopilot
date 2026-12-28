@@ -46,7 +46,7 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
     { id: 'claude', name: 'Claude', default: true }, { id: 'codex', name: 'Codex', default: false }, { id: 'opencode', name: 'OpenCode', default: false }
   ] } })
   process.env.ORCA_CLI_COMMAND = join(shop, '../orca')
-  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\necho "$*" >> '${shop}/../cli.log'\nif [ "$1 $2" = 'agent installed' ]; then echo '${installed}'; exit; fi\nif [ "$1 $2" = 'agent launch' ]; then echo '{"ok":true,"result":{}}'; exit; fi\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\necho '{"ok":true,"result":{}}'\n`, { mode: 0o755 })
+  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\necho "$*" >> '${shop}/../cli.log'\nif [ "$1 $2" = 'agent installed' ]; then echo '${installed}'; exit; fi\nif [ "$1 $2" = 'agent launch' ]; then echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_1"}}}'; exit; fi\nif [ "$1" = terminal ]; then echo '{"ok":true,"result":{}}'; exit; fi\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\necho '{"ok":true,"result":{}}'\n`, { mode: 0o755 })
 
   const answers: Record<string, (params: any) => any> = {
     'workspace.list': () => ({ workspaces: [workspace, ...results()], truncated: false }),
@@ -75,6 +75,7 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
     if (!answers[method]) throw Object.assign(new Error(`Not in the harness: ${method}`), { code: 'unknown_method' })
     return answers[method](params)
   }
+  const changed = new Set<(change: { key: string }) => void>()
   const saved: Record<string, unknown> = { command: process.env.AP ?? join(root, 'demo/ap') }
   const orca = {
     host: { call, has: () => true },
@@ -82,8 +83,12 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
     events: { on: () => ({ dispose() {} }) },
     settings: {
       get: async (key: string) => saved[key],
-      set: async (key: string, value: unknown) => void (saved[key] = value),
-      onDidChange: () => ({ dispose() {} })
+      set: async (key: string, value: unknown) => {
+        saved[key] = value
+        for (const listener of changed) listener({ key })
+        for (const page of pages) page.write(`data: ${JSON.stringify({ event: '@settings', payload: { key } })}\n\n`)
+      },
+      onDidChange: (listener: (change: { key: string }) => void) => (changed.add(listener), { dispose: () => changed.delete(listener) })
     },
     panels: {
       handle: (name: string, handler: any) => (handlers.set(name, handler), { dispose() {} }),
@@ -98,7 +103,12 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   const shim = `<script>
     const listeners = {}
     new EventSource('/events').onmessage = ({ data }) => { const m = JSON.parse(data); (listeners[m.event] ?? []).forEach((f) => f(m.payload)) }
-    window.orca = { locale: ${JSON.stringify(process.env.LOCALE ?? 'en')}, plugin: {
+    const post = async (path, body) => (await fetch(path, { method: 'POST', body: JSON.stringify(body ?? null) })).json()
+    window.orca = { settings: {
+      get: async (key) => (await post('/settings', { key })).value,
+      set: (key, value) => post('/settings', { key, value }),
+      onDidChange: (f) => { (listeners['@settings'] ??= []).push(f) }
+    }, locale: ${JSON.stringify(process.env.LOCALE ?? 'en')}, plugin: {
       on: (event, f) => { (listeners[event] ??= []).push(f) },
       request: async (name, input) => {
         const reply = await (await fetch('/request/' + name, { method: 'POST', body: JSON.stringify(input ?? null) })).json()
@@ -116,6 +126,14 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
       response.writeHead(200, { 'content-type': 'text/event-stream' })
       pages.add(response)
       request.on('close', () => pages.delete(response))
+      return
+    }
+    if (path === '/settings') {
+      let body = ''
+      for await (const part of request) body += part
+      const { key, value } = JSON.parse(body)
+      if (value !== undefined) await orca.settings.set(key, value)
+      response.end(JSON.stringify({ value: await orca.settings.get(key) }))
       return
     }
     if (path.startsWith('/request/')) {

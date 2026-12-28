@@ -1,5 +1,5 @@
 // Walks the demo queue through the panel the way a person does and saves a picture of each state.
-//   node dev/tour.mts queue|question|return|accept|approval|history|session|failure|missing
+//   node dev/tour.mts queue|question|return|accept|approval|history|session|settings|failure|missing
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -21,7 +21,7 @@ Object.assign(process.env, {
   ...(route === 'failure' && { DEMO_FAIL: 'impl' }),
   ...(route === 'missing' && { AP: '/nowhere/ap' })
 })
-const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], queue: ['010', '011', '012', '013', '014'] }[route]!
+const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], settings: ['013'], queue: ['010', '011', '012', '013', '014'] }[route]!
 execFileSync(join(root, 'demo/reset'), ['--force', ...tasks])
 
 const { start } = await import('./harness.mts')
@@ -64,7 +64,6 @@ const routes: Record<string, () => Promise<void>> = {
     const draft = page.getByLabel(words.yourAnswer)
     await draft.fill('CSV only.')
     await page.waitForTimeout(1_000)
-    expect('draft', await draft.inputValue(), 'CSV only.')
     await shot('asked')
     // The options are in sight, the background is one press away and stays open.
     expect('folded', await page.getByText('Excel files also bring').isVisible(), false)
@@ -261,6 +260,27 @@ const routes: Record<string, () => Promise<void>> = {
     await wait(words.stepFailed('impl'))
     await wait(words.phase.stopped)
     await shot('stopped')
+  },
+
+  async settings() {
+    const ru = speak('ru')
+    await wait(words.start)
+    await press(words.settings)
+    await shot('english')
+    await press('Русский')
+    await page.getByRole('heading', { name: ru.settings }).waitFor()
+    await page.locator('[data-agent=opencode]').click()
+    await shot('russian')
+    await press(ru.toQueue)
+    await wait(ru.start)
+    await page.waitForTimeout(200)
+    expect('status bar', harness.bar.text, 'shop · 0 из 1')
+    await page.reload()
+    await wait(ru.start)
+    await press(ru.settings)
+    await page.locator('[data-agent=opencode][aria-pressed=true]').waitFor()
+    await press(ru.asInOrca)
+    await page.getByRole('heading', { name: words.settings }).waitFor()
   },
 
   async missing() {

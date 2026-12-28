@@ -47,6 +47,22 @@
     ],
     "settings": [
       {
+        "key": "language",
+        "title": "Language",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "en",
+          "ru"
+        ],
+        "enumLabels": [
+          "As in Orca",
+          "English",
+          "Русский"
+        ]
+      },
+      {
         "key": "command",
         "title": "Autopilot command",
         "description": "Path to ap. Leave it empty to use the installed one.",

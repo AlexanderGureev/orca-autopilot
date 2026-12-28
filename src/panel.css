@@ -66,6 +66,7 @@ button.step:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-a
 .split .button:first-child:not(:last-child) { border-radius: 6px 0 0 6px; overflow: hidden; text-overflow: ellipsis; }
 .split .button + .button { border-radius: 0 6px 6px 0; margin-left: -1px; padding: 6px 8px; }
 .split .main + .main { border-left-color: rgb(255 255 255 / .3); }
+.group + .agents { margin: 0 8px 18px; }
 .agents { flex-basis: 100%; padding: 4px; border: 1px solid var(--line); border-radius: 6px; }
 .agents button { display: flex; align-items: baseline; gap: 8px; width: 100%; padding: 6px 8px; border: 0; background: none; border-radius: 4px; text-align: left; }
 .agents button::before { content: '' / ''; width: 10px; flex: none; }

@@ -61,6 +61,11 @@ const en = {
   chooseAgent: 'Choose an agent',
   byDefault: 'default in Orca',
   toQueue: 'Queue',
+  settings: 'Settings',
+  language: 'Language',
+  asInOrca: 'As in Orca',
+  agent: 'Agent to discuss with',
+  agentNote: 'It opens as a chat or a terminal, as set in Orca, and starts on the question at once.',
   readMore: 'Read more',
   attempt: (one: number, of: number) => `Attempt ${one} of ${of}`,
   previous: 'Previous attempt',
@@ -179,6 +184,11 @@ const ru: Words = {
   chooseAgent: 'Выбрать агента',
   byDefault: 'по умолчанию в Orca',
   toQueue: 'Очередь',
+  settings: 'Настройки',
+  language: 'Язык',
+  asInOrca: 'Как в Orca',
+  agent: 'Агент для обсуждений',
+  agentNote: 'Откроется чатом или терминалом, как настроено в Orca, и сразу займётся вопросом.',
   readMore: 'Подробнее',
   attempt: (one, of) => `Попытка ${one} из ${of}`,
   previous: 'Предыдущая попытка',
@@ -258,5 +268,8 @@ const ru: Words = {
   helpRules: (read) =>
     `Сначала прочитай:\n${read}\n\nНе отвечай на вопрос за меня и не управляй запуском. Решение принимаю я.`
 }
+
+/** The saved choice, or the language of Orca. */
+export const language = (saved: unknown, orca: string): string => (saved === 'en' || saved === 'ru' ? saved : orca)
 
 export const speak = (locale: string): Words => (locale.toLowerCase().startsWith('ru') ? ru : en)

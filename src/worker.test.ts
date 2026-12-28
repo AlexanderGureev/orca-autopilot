@@ -43,7 +43,7 @@ test('shows the queue of the focused branch and starts it in a terminal', async 
   // Discussing must never start a real agent from a test.
   const log = join(path, 'cli.log')
   process.env.ORCA_CLI_COMMAND = join(path, 'orca')
-  const installed = { ok: true, result: { agents: [{ id: 'codex', name: 'Codex' }, { id: 'claude', name: 'Claude', default: true }] } }
+  const installed = { ok: true, result: { agents: [{ id: 'codex', name: 'Codex' }, { id: 'claude', name: 'Claude', default: true }], outcome: { kind: 'terminal', handle: 't9' } } }
   writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\necho "$1 $2 $3 $4" >> '${log}'\necho '${JSON.stringify(installed)}'\n`, { mode: 0o755 })
 
   const host = mockHost({

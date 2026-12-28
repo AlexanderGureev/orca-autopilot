@@ -2,11 +2,14 @@
 import type { Agents, Entry, Item, Mark, Question, Row, Run, Session, StepRow, View } from './protocol.ts'
 import { esc, folded } from './markdown.ts'
 import { logo } from './logo.ts'
-import { clock, speak } from './text.ts'
+import { clock, language, speak } from './text.ts'
 
-type Mode = { name: 'run' | 'runs' | 'ask' | 'session' } | { name: 'add'; items?: Item[]; picked: Set<string>; added?: string[] }
+type Mode = { name: 'run' | 'runs' | 'ask' | 'session' | 'settings' } | { name: 'add'; items?: Item[]; picked: Set<string>; added?: string[] }
 
-const words = speak(orca.locale)
+let locale = orca.locale
+let words = speak(locale)
+/** auto, en or ru. */
+let saved = 'auto'
 
 let view: View | undefined
 let mode: Mode = { name: 'run' }
@@ -24,6 +27,7 @@ const glyphs = {
   resume: '<path d="M4 2.2v9.6L11.5 7z"/>',
   runs: '<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="5.3"/><path d="M7 4v3.2l2.1 1.3"/></g>',
   next: '<path d="m5.2 3 4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+  settings: '<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 4.2h5.4M11 4.2h1M2 9.8h1M6.6 9.8H12"/><circle cx="9.2" cy="4.2" r="1.8"/><circle cx="4.8" cy="9.8" r="1.8"/></g>',
   back: '<path d="M8.8 3 4.8 7l4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
 }
 const icon = (act: string, glyph: keyof typeof glyphs, label: string, off = false) =>
@@ -46,11 +50,20 @@ const blank = ([title, text]: string[], actions = '') =>
 const changes = ({ files, added, removed }: { files: number; added: number; removed: number }) =>
   `${words.files(files)} <span class="plus">+${added}</span> −${removed}`
 
+const agentRows = () => agents.list.map((one) =>
+  `<button type="button" data-agent="${esc(one.id)}" aria-pressed="${one.id === agents.chosen}"><span>${esc(one.name)}</span>${one.byDefault ? `<small>${words.byDefault}</small>` : ''}</button>`).join('')
+
+function settings(): string {
+  const languages = [['auto', words.asInOrca], ['en', 'English'], ['ru', 'Русский']]
+  return `<p class="group">${words.language}</p><div class="agents">${languages.map(([id, name]) =>
+      `<button type="button" data-language="${id}" aria-pressed="${id === saved}"><span>${name}</span></button>`).join('')}</div>
+    ${agents.list.length ? `<p class="group">${words.agent}</p><div class="agents">${agentRows()}</div><p class="group">${words.agentNote}</p>` : ''}`
+}
+
 // One button starts the chosen agent, the other opens the choice right under it.
 function agentButton(label: string, main = false): string {
   const chosen = agents.list.find((one) => one.id === agents.chosen)
-  const list = choosing ? `<div class="agents" role="group" aria-label="${words.chooseAgent}">${agents.list.map((one) =>
-    `<button type="button" data-agent="${esc(one.id)}" aria-pressed="${one.id === agents.chosen}"><span>${esc(one.name)}</span>${one.byDefault ? `<small>${words.byDefault}</small>` : ''}</button>`).join('')}</div>` : ''
+  const list = choosing ? `<div class="agents" role="group" aria-label="${words.chooseAgent}">${agentRows()}</div>` : ''
   const arrow = agents.list.length > 1
     ? `<button type="button" class="button${main ? ' main' : ''}" data-act="agents" aria-label="${words.chooseAgent}" title="${words.chooseAgent}" aria-expanded="${choosing}"${pending ? ' disabled' : ''}><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m2 3.5 3 3 3-3"/></svg></button>` : ''
   return `<span class="split">${button('discuss', chosen ? `${label}: ${chosen.name}` : label, main)}${arrow}</span>${list}`
@@ -59,6 +72,7 @@ function agentButton(label: string, main = false): string {
 // ---- parts of the screen
 
 function head(): string {
+  if (mode.name === 'settings') return `<div class="title">${icon('leave', 'back', words.toQueue)}<h1>${words.settings}</h1></div>`
   if (!view || (view.kind === 'none' && !view.runs)) return ''
   if (mode.name === 'runs') {
     return `<div class="title">${icon('runs-close', 'back', words.back)}<h1>${words.runs}</h1><span class="branch">${esc(view.project)}</span></div>`
@@ -72,12 +86,12 @@ function head(): string {
 
   const control = run?.phase === 'running' ? 'pause' : run?.phase === 'paused' ? 'resume' : undefined
   const at = run?.finishedAt ?? run?.since
-  const label = view.picked && at ? words.runOf(words.when(at, orca.locale)) : view.branch
+  const label = view.picked && at ? words.runOf(words.when(at, locale)) : view.branch
   const back = view.picked
     ? `<div class="back"><button type="button" data-act="runs">${words.toRuns}</button><button type="button" data-act="current">${words.toCurrent}</button></div>`
     : ''
   const title = `${back}<div class="title">${logo}<h1>${esc(view.project)}</h1><span class="branch">${esc(label)}</span>${
-    view.runs && mode.name === 'run' && !view.picked ? icon('runs', 'runs', words.runs) : ''}${control ? icon(control, control, words[control]) : ''}</div>`
+    view.runs && mode.name === 'run' && !view.picked ? icon('runs', 'runs', words.runs) : ''}${mode.name === 'run' && !view.picked ? icon('settings', 'settings', words.settings) : ''}${control ? icon(control, control, words[control]) : ''}</div>`
   if (!run || mode.name === 'add') return title
 
   const parts = run.direct
@@ -194,7 +208,7 @@ function runRows(rows: Row[]): string {
       : row.phase === 'cancelled' ? words.phase.cancelled : row.merged === undefined ? '' : row.merged ? words.inMain : words.notInMain
     return `<button type="button" class="task" data-run="${esc(row.id)}"${row.id === view!.run?.id ? ' aria-current="true"' : ''}>${mark(row.mark)}<span class="name">${esc(row.title || words.queue)}${
       row.branch ? `<small>${esc(row.branch)}</small>` : ''}</span><span class="state${hot ? ' hot' : ''}">${state}</span>${
-      row.open ? '' : `<span class="at">${row.at ? words.when(row.at, orca.locale) : ''}</span>`}</button>`
+      row.open ? '' : `<span class="at">${row.at ? words.when(row.at, locale) : ''}</span>`}</button>`
   }
   const group = (label: string, some: Row[]) => (some.length ? `<p class="group">${label}</p>${some.map(line).join('')}` : '')
   return group(words.now, rows.filter((row) => row.open)) + group(words.earlier, rows.filter((row) => !row.open))
@@ -213,6 +227,7 @@ function picker(state: Extract<Mode, { name: 'add' }>): string {
 }
 
 function list(): string {
+  if (mode.name === 'settings') return settings()
   if (!view) return blank([words.loading, ''])
   const others = view.others.length
     ? `<p class="group">${words.waiting}</p>${view.others.map((one) => `<button type="button" class="task" data-project="${esc(one.id)}">${mark('ask')}<span class="name">${esc(one.name)}</span></button>`).join('')}`
@@ -238,6 +253,7 @@ function foot(): string {
       : button('add-next', words.next, true, !mode.picked.size) + button('back', words.back)
   }
   if (mode.name === 'ask' && view?.run?.question) return askFoot(view.run)
+  if (mode.name === 'settings') return ''
   if (mode.name === 'session') return view?.session ? agentButton(words.askStep) : ''
   if (!view?.run || mode.name === 'runs') return ''
   return button('screen', words.screen) + (!view.picked ? button('add', words.add) : /^(done|cancelled)$/.test(view.run.phase) ? agentButton(words.discuss) : '')
@@ -405,6 +421,11 @@ async function press(name: string): Promise<void> {
       choosing = !choosing
       if (choosing) agents = await request('agents.get').catch(() => agents)
       return draw()
+    case 'settings':
+      mode = { name: 'settings' }
+      draw()
+      agents = await request('agents.get').catch(() => agents)
+      return draw()
     case 'ask':
       mode = { name: 'ask' }
       draw()
@@ -436,7 +457,7 @@ async function press(name: string): Promise<void> {
       draw()
       return void (await request('runs.list', { ...shown(), open }))
     }
-    case 'current': return pick(null)
+    case 'current': return pickRun(null)
     case 'add': {
       const state: Mode = { name: 'add', picked: new Set() }
       mode = state
@@ -469,7 +490,7 @@ async function press(name: string): Promise<void> {
   }
 }
 
-async function pick(run: string | null): Promise<void> {
+async function pickRun(run: string | null): Promise<void> {
   await ask('pick', () => request('runs.pick', { project: view!.id!, run }))
   // A run picked for its question opens on it.
   mode = { name: run && view?.run?.question ? 'ask' : 'run' }
@@ -496,11 +517,12 @@ document.addEventListener('click', (event) => {
   }
   const target = (event.target as Element).closest<HTMLElement>('button')
   if (!target) return
-  const { act, task, project, run, node, agent } = target.dataset
+  const { act, task, project, run, node, agent, language: pick } = target.dataset
   if (act) void press(act)
   if (task) void request('task.open', { ...shown(), id: view?.run?.open?.task === task ? null : task })
-  if (run) void pick(run)
+  if (run) void pickRun(run)
   if (node) void openSession(node)
+  if (pick) void orca.settings.set('language', pick)
   if (agent) {
     choosing = false
     void request('agents.choose', { id: agent }).then((next) => (agents = next)).finally(draw)
@@ -531,16 +553,26 @@ async function hold(): Promise<void> {
   }
 }
 
+async function readLanguage(): Promise<void> {
+  saved = String((await orca.settings.get('language').catch(() => undefined)) ?? 'auto')
+  locale = language(saved, orca.locale)
+  words = speak(locale)
+  document.documentElement.lang = locale
+  draw()
+}
+
 orca.plugin.on('view', show)
+orca.settings.onDidChange(({ key }) => {
+  if (key === 'language') void readLanguage()
+})
 new ResizeObserver(rail).observe($('list'))
 setInterval(tick, 1_000)
-draw()
+void readLanguage()
 void hold()
 void request('agents.get').then((found) => {
   agents = found
   draw()
 }, () => {})
-document.documentElement.lang = orca.locale
 void request('view.get', { locale: orca.locale }).then(show, (error) => {
   note = `${words.wentWrong}. ${error.message}`
   draw()
