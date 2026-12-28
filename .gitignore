@@ -1,0 +1,4 @@
+.orca/
+node_modules/
+dev/shots/
+.DS_Store

@@ -1,0 +1,89 @@
+{
+  "manifestVersion": 2,
+  "id": "autopilot",
+  "name": "Autopilot",
+  "version": "0.1.0",
+  "description": "The Autopilot queue beside your work: progress, questions and the result.",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "The Autopilot panel beside an agent: the queue, a question from an agent and the checked result"
+  },
+  "homepage": "https://github.com/AlexanderGureev/autopilot",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "autopilot",
+        "title": "Autopilot",
+        "icon": "activity",
+        "entry": "src/panel.html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "run",
+        "icon": "activity",
+        "text": "Autopilot",
+        "command": "open"
+      }
+    ],
+    "commands": [
+      {
+        "id": "open",
+        "title": "Autopilot: show panel"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "command",
+        "title": "Autopilot command",
+        "description": "Path to ap. Leave it empty to use the installed one.",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/.local/bin/ap"
+      },
+      {
+        "key": "agent",
+        "title": "Agent for discussions",
+        "type": "string",
+        "default": "claude",
+        "enum": [
+          "claude",
+          "codex"
+        ]
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "workspace:create"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Autopilot for the demo shop. The repository of the shop names its own state directory, and there
+# ap sees only the stand-in agents. Anywhere else this is the installed ap.
+set -eu
+here=$(cd -P "$(dirname "$0")" && pwd)
+real=${AUTOPILOT_BIN:-$HOME/.local/bin/autopilot}
+root=$(git config --local --get autopilot.demo 2>/dev/null || true)
+[ -n "$root" ] || exec "$real" "$@"
+
+mkdir -p "$root/home" "$root/tmp"
+exec /usr/bin/env -i HOME="$root/home" TMPDIR="$root/tmp" PATH="$here/fake:/usr/bin:/bin" \
+    TERM="${TERM:-xterm-256color}" LC_ALL=en_US.UTF-8 AUTOPILOT_LANG="${AUTOPILOT_LANG:-ru}" \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+    "$real" "$@"

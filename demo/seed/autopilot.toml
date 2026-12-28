@@ -1,0 +1,34 @@
+version = 2
+
+[sources.specs]
+workflow = "feature"
+inputs.spec = { from = "path" }
+adapter = "specs"
+directory = "spec/actual"
+
+[execution]
+queueWorkspace = "git"
+maxParallel = 3
+
+[git]
+verify = ["demo-verify"]
+maxRepairs = 2
+
+[implementation]
+executor = "claude"
+
+[operations."shop.architecture@1"]
+kind = "agent"
+executor = "codex"
+description = "Check module boundaries"
+instruction = "Demo. Review the module boundaries without editing."
+inputs.subject = { type = "string" }
+outputs.accepted = { type = "boolean" }
+
+[operations."shop.review@1"]
+kind = "agent"
+executor = "claude"
+description = "Check the behaviour"
+instruction = "Demo. Review the behaviour without editing."
+inputs.subject = { type = "string" }
+outputs.accepted = { type = "boolean" }

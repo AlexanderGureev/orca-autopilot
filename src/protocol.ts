@@ -1,0 +1,114 @@
+// What the panel and the worker say to each other. Both sides include this file.
+export type Mark = 'done' | 'run' | 'ask' | 'fail' | 'wait' | 'cancel'
+
+export interface Task {
+  id: string
+  key: string
+  name: string
+  mark: Mark
+  /** Keys of the unfinished tasks this one waits for. */
+  after: string[]
+}
+
+export interface StepRow {
+  id: string
+  /** Empty for the row that stands for the Git steps of the commit. */
+  name: string
+  who: string
+  mark: Mark
+  lane: number
+  /** Indexes of the rows this one follows. */
+  from: number[]
+  since?: number
+  said?: string
+  returns: number
+}
+
+export interface Question {
+  id: string
+  jobId: string
+  task: string
+  kind: 'question' | 'approval'
+  text: string
+  /** The candidate an approval is about. */
+  candidate?: { version: string; files: number; added: number; removed: number }
+  /** The approval word for word, with its subject and exact revision. */
+  details?: string
+}
+
+export interface Result {
+  files: number
+  added: number
+  removed: number
+  branch: string
+  complete: boolean
+  merged: boolean
+}
+
+export interface Run {
+  id: string
+  phase: 'queued' | 'running' | 'paused' | 'stopped' | 'done' | 'cancelled'
+  live: boolean
+  since?: number
+  durationMs?: number
+  tasks: Task[]
+  open?: { task: string; steps: StepRow[] }
+  question?: Question
+  moreQuestions: number
+  failure?: { task: string; step: string; reason: string }
+  result?: Result
+}
+
+/** What the panel showed when the person pressed. A command never goes to another project or run. */
+export interface Target {
+  project: string
+  run?: string
+}
+
+export interface View {
+  /** The workspace, unless it has no Autopilot project. */
+  id?: string
+  kind: 'none' | 'empty' | 'run' | 'problem'
+  project: string
+  branch: string
+  problem?: { code: string; message: string }
+  run?: Run
+  /** Other projects with an open question. */
+  others: { id: string; name: string }[]
+}
+
+export interface Item {
+  key: string
+  title: string
+  references: string[]
+  problem?: string
+}
+
+export type Failure = { ok: false; code: string; message: string }
+export type Reply = { ok: true } | Failure
+
+declare module 'orca' {
+  interface PluginRequests {
+    /** The worker has no locale of its own, so the panel brings Orca's. */
+    'view.get': { input: { locale: string }; output: View }
+    /** Stays pending while the panel is on screen, so the worker follows details only then. */
+    'panel.hold': { output: null }
+    'task.open': { input: Target & { id: string | null }; output: Reply }
+    'run.answer': { input: Target & { question: string; text: string }; output: Reply }
+    'run.decide': { input: Target & { question: string; approve: boolean }; output: Reply }
+    'run.pause': { input: Target; output: Reply }
+    'run.continue': { input: Target; output: Reply }
+    'run.start': { input: Target; output: Reply }
+    'run.screen': { input: Target; output: Reply }
+    'run.discuss': { input: Target; output: Reply }
+    'result.review': { input: Target; output: Reply }
+    'result.merge': { input: Target; output: Reply }
+    'queue.items': { input: Target; output: { items: Item[] } | Failure }
+    'queue.preview': { input: Target & { keys: string[] }; output: { added: string[] } | Failure }
+    'queue.add': { input: Target & { keys: string[] }; output: Reply }
+    'project.open': { input: { id: string }; output: Reply }
+  }
+  interface PluginPanelEvents {
+    view: View
+  }
+}

@@ -1,0 +1,179 @@
+// Every word a person reads. The panel follows the language of Orca.
+const pad = (value: number) => String(value).padStart(2, '0')
+
+export function clock(ms: number): string {
+  const all = Math.max(0, Math.floor(ms / 1000))
+  const hours = Math.floor(all / 3600)
+  const minutes = Math.floor(all / 60) % 60
+  return hours ? `${hours}:${pad(minutes)}:${pad(all % 60)}` : `${minutes}:${pad(all % 60)}`
+}
+
+function span(ms: number, hour: string, minute: string, less: string): string {
+  const minutes = Math.floor(ms / 60_000)
+  if (minutes < 1) return less
+  const hours = Math.floor(minutes / 60)
+  return [hours && `${hours} ${hour}`, minutes % 60 && `${minutes % 60} ${minute}`].filter(Boolean).join(' ')
+}
+
+const en = {
+  noProject: ['No Autopilot here', 'The project needs an autopilot.toml file in its root.'],
+  empty: ['The queue is empty', 'Add tasks and they will show up here.'],
+  missing: ['ap is not found', 'Install Autopilot or set the path to ap in the plugin settings.'],
+  outdated: ['Update Autopilot', 'This plugin needs a newer version. Run ap update.'],
+  tooNew: ['Update the plugin', 'Autopilot is newer than this plugin understands.'],
+  broken: 'Autopilot did not answer',
+  loading: 'Reading the state',
+
+  allDone: 'All tasks are done',
+  done: (ready: number, total: number) => `${ready} of ${total} done`,
+  phase: { queued: 'not started', paused: 'paused', stopped: 'stopped', cancelled: 'cancelled', running: '', done: '' },
+  after: (keys: string[]) => `after ${keys.join(', ')}`,
+  asks: 'needs an answer',
+  failed: 'failed',
+  commit: 'commit',
+  returns: (count: number) => `returned${count > 1 ? ` ×${count}` : ''}`,
+  marks: { done: 'done', run: 'running', ask: 'needs an answer', fail: 'failed', wait: 'waiting', cancel: 'cancelled' },
+  span: (ms: number) => span(ms, 'h', 'min', 'under a minute'),
+  files: (count: number) => `${count} ${count === 1 ? 'file' : 'files'}`,
+
+  start: 'Start',
+  pause: 'Pause',
+  resume: 'Continue',
+  answer: 'Answer',
+  answerAndGo: 'Answer and continue',
+  yourAnswer: 'Your answer',
+  approve: 'Approve',
+  reject: 'Reject',
+  discuss: 'Discuss with an agent',
+  explain: 'Look into it with an agent',
+  question: 'question',
+  approval: 'needs a decision',
+  version: 'Version',
+  details: 'Details',
+  more: (count: number) => `More questions: ${count}`,
+  stepFailed: (step: string) => `Step ${step} failed`,
+
+  checked: 'The result is checked',
+  partial: 'The result is incomplete',
+  merged: (branch: string) => `Merged into ${branch}`,
+  review: 'Review',
+  merge: (branch: string) => `Merge into ${branch}`,
+  confirmMerge: (branch: string) => `Merge the result into ${branch}?`,
+  yesMerge: 'Merge',
+  cancel: 'Cancel',
+
+  screen: 'Graph and sessions',
+  add: 'Add tasks',
+  back: 'Back to the queue',
+  choose: 'What to add to the queue',
+  nothing: 'No free tasks.',
+  willAdd: 'Will join the queue',
+  willStart: 'The queue is running, so new tasks may start at once.',
+  next: 'Next',
+  confirmAdd: 'Add',
+
+  waiting: 'Need an answer',
+  wentWrong: 'That did not work',
+  errors: {
+    dirty: 'The project folder has uncommitted changes. Commit or remove them and try again.',
+    branch: 'The project folder is on another branch. Switch to the original one and try again.',
+    partial: 'The result is incomplete, it is too early to merge.',
+    stale_request: 'The question has changed. Read the new one and answer it.',
+    diverged: 'The branch has moved on, so the result needs a real merge.',
+    no_project: 'Orca does not know the project of this folder.',
+    moved: 'The run has changed meanwhile. Check the screen and repeat.'
+  } as Record<string, string>,
+
+  bar: { asks: 'needs an answer', stopped: 'stopped', of: (ready: number, total: number) => `${ready} of ${total}` },
+  helpAnswer: (text: string) =>
+    `An agent in an Autopilot run asked: “${text}”. Help me choose the answer: explain the options and what follows from them.`,
+  helpFailure: 'An Autopilot run has stopped. Explain why and suggest what to do next.',
+  helpRules: (read: string) =>
+    `Read this first:\n${read}\n\nDo not answer the question for me and do not control the run. The decision is mine.`
+}
+
+export type Words = typeof en
+
+const ru: Words = {
+  noProject: ['Здесь нет Autopilot', 'В корне проекта нужен файл autopilot.toml.'],
+  empty: ['Очередь пуста', 'Добавьте задачи, и они появятся здесь.'],
+  missing: ['Не найден ap', 'Установите Autopilot или укажите путь к ap в настройках плагина.'],
+  outdated: ['Обновите Autopilot', 'Плагину нужна версия новее. Выполните ap update.'],
+  tooNew: ['Обновите плагин', 'Autopilot новее, чем понимает этот плагин.'],
+  broken: 'Autopilot не ответил',
+  loading: 'Читаю состояние',
+
+  allDone: 'Все задачи готовы',
+  done: (ready, total) => `Готово ${ready} из ${total}`,
+  phase: { queued: 'не запущено', paused: 'на паузе', stopped: 'остановлено', cancelled: 'отменено', running: '', done: '' },
+  after: (keys) => `после ${keys.join(', ')}`,
+  asks: 'ждёт ответа',
+  failed: 'не выполнено',
+  commit: 'коммит',
+  returns: (count) => `возврат${count > 1 ? ` ×${count}` : ''}`,
+  marks: { done: 'готово', run: 'в работе', ask: 'ждёт ответа', fail: 'не выполнено', wait: 'ожидает', cancel: 'отменено' },
+  span: (ms) => span(ms, 'ч', 'мин', 'меньше минуты'),
+  files: (count) => {
+    const tail = count % 100
+    const last = count % 10
+    const word = tail > 10 && tail < 15 ? 'файлов' : last === 1 ? 'файл' : last > 1 && last < 5 ? 'файла' : 'файлов'
+    return `${count} ${word}`
+  },
+
+  start: 'Запустить',
+  pause: 'Пауза',
+  resume: 'Продолжить',
+  answer: 'Ответить',
+  answerAndGo: 'Ответить и продолжить',
+  yourAnswer: 'Ваш ответ',
+  approve: 'Одобрить',
+  reject: 'Отклонить',
+  discuss: 'Обсудить с агентом',
+  explain: 'Разобраться с агентом',
+  question: 'вопрос',
+  approval: 'нужно решение',
+  version: 'Версия',
+  details: 'Подробности',
+  more: (count) => `Ещё вопросов: ${count}`,
+  stepFailed: (step) => `Шаг ${step} не выполнен`,
+
+  checked: 'Результат проверен',
+  partial: 'Результат неполный',
+  merged: (branch) => `Влито в ${branch}`,
+  review: 'Посмотреть',
+  merge: (branch) => `Влить в ${branch}`,
+  confirmMerge: (branch) => `Влить результат в ${branch}?`,
+  yesMerge: 'Влить',
+  cancel: 'Отмена',
+
+  screen: 'Граф и сессии',
+  add: 'Добавить задачи',
+  back: 'Назад к очереди',
+  choose: 'Что добавить в очередь',
+  nothing: 'Свободных задач нет.',
+  willAdd: 'Добавятся в очередь',
+  willStart: 'Очередь уже работает, поэтому новые задачи могут начаться сразу.',
+  next: 'Дальше',
+  confirmAdd: 'Добавить',
+
+  waiting: 'Ждут ответа',
+  wentWrong: 'Не получилось',
+  errors: {
+    dirty: 'В папке проекта есть незакоммиченные изменения. Закоммитьте или уберите их и повторите.',
+    branch: 'Папка проекта сейчас на другой ветке. Переключитесь на исходную и повторите.',
+    partial: 'Результат неполный, вливать его рано.',
+    stale_request: 'Вопрос изменился. Прочитайте новый и ответьте на него.',
+    diverged: 'Ветка ушла вперёд, без слияния результат не влить.',
+    no_project: 'Orca не знает проект этой папки.',
+    moved: 'Запуск за это время сменился. Проверьте экран и повторите.'
+  },
+
+  bar: { asks: 'нужен ответ', stopped: 'остановлено', of: (ready, total) => `${ready} из ${total}` },
+  helpAnswer: (text) =>
+    `Агент в запуске Autopilot задал вопрос: «${text}». Помоги мне выбрать ответ: объясни варианты и последствия.`,
+  helpFailure: 'Запуск Autopilot остановился. Объясни причину и предложи, что сделать дальше.',
+  helpRules: (read) =>
+    `Сначала прочитай:\n${read}\n\nНе отвечай на вопрос за меня и не управляй запуском. Решение принимаю я.`
+}
+
+export const speak = (locale: string): Words => (locale.toLowerCase().startsWith('ru') ? ru : en)

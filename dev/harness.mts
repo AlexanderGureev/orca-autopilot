@@ -1,0 +1,144 @@
+// Runs the plugin's real worker and panel without Orca. The page talks to the worker over HTTP, and
+// "terminals" are plain child processes. Everything else, ap included, is real.
+import { spawn } from 'node:child_process'
+import { createServer, type ServerResponse } from 'node:http'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+import { join, resolve } from 'node:path'
+
+const root = resolve(import.meta.dirname, '..')
+const src = join(root, 'src')
+const shop = join(process.env.DEMO_ROOT!, 'shop')
+
+// Orca refuses a reply with a field that is present but undefined.
+function strict(value: unknown, path = 'reply'): void {
+  if (value === undefined) throw new Error(`${path} is undefined`)
+  if (value && typeof value === 'object') for (const [key, one] of Object.entries(value)) strict(one, `${path}.${key}`)
+}
+
+export interface Harness {
+  url: string
+  calls: { method: string; params: any }[]
+  bar: any
+  logs: string[]
+  close(): Promise<void>
+}
+
+export async function start(env: Record<string, string> = {}): Promise<Harness> {
+  Object.assign(process.env, env)
+  const calls: Harness['calls'] = []
+  const logs: string[] = []
+  const pages = new Set<ServerResponse>()
+  const handlers = new Map<string, (input: any, context: any) => any>()
+  const children = new Set<ReturnType<typeof spawn>>()
+  const self: any = { calls, logs, bar: undefined }
+
+  const workspace = { id: 'shop', kind: 'worktree', name: 'shop', project: 'shop', projectId: 'p1', path: shop, branch: 'main', hostId: 'local' }
+  const context = { workspaceId: 'shop', branch: 'main', displayName: 'shop', terminals: [] }
+  const answers: Record<string, (params: any) => any> = {
+    'workspace.list': () => ({ workspaces: [workspace], truncated: false }),
+    'workspace.readContext': () => context,
+    'terminal.list': () => ({ terminals: [], truncated: false }),
+    'terminal.focus': () => ({ focused: true }),
+    'terminal.create': ({ command }) => {
+      if (!/ watch /.test(command)) {
+        const child = spawn('/bin/sh', ['-c', `${command} --json`], { cwd: shop, stdio: 'ignore' })
+        children.add(child)
+        child.on('close', () => children.delete(child))
+      }
+      return { terminalId: `t${calls.length}` }
+    },
+    'statusBar.update': (params) => ((self.bar = params), { ok: true }),
+    'agent.launch': () => ({ terminalId: 'agent' })
+  }
+  const call = async (method: string, params: any) => {
+    calls.push({ method, params })
+    if (!answers[method]) throw Object.assign(new Error(`Not in the harness: ${method}`), { code: 'unknown_method' })
+    return answers[method](params)
+  }
+  const orca = {
+    host: { call, has: () => true },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    settings: {
+      get: async (key: string) => ({ command: process.env.AP ?? join(root, 'demo/ap'), agent: 'claude' })[key],
+      onDidChange: () => ({ dispose() {} })
+    },
+    panels: {
+      handle: (name: string, handler: any) => (handlers.set(name, handler), { dispose() {} }),
+      post: (event: string, payload: unknown) => {
+        strict(payload)
+        for (const page of pages) page.write(`data: ${JSON.stringify({ event, payload })}\n\n`)
+      }
+    },
+    log: (line: string) => logs.push(line)
+  }
+
+  const shim = `<script>
+    const listeners = {}
+    new EventSource('/events').onmessage = ({ data }) => { const m = JSON.parse(data); (listeners[m.event] ?? []).forEach((f) => f(m.payload)) }
+    window.orca = { locale: ${JSON.stringify(process.env.LOCALE ?? 'en')}, plugin: {
+      on: (event, f) => { (listeners[event] ??= []).push(f) },
+      request: async (name, input) => {
+        const reply = await (await fetch('/request/' + name, { method: 'POST', body: JSON.stringify(input ?? null) })).json()
+        if (reply.error) throw Object.assign(new Error(reply.error.message), reply.error)
+        return reply.result
+      } } }
+    document.documentElement.className = new URLSearchParams(location.search).get('theme') ?? 'light'
+  </script><style>
+    :root.dark { --orca-background:#141414; --orca-foreground:#ededed; --orca-muted:#202020; --orca-muted-foreground:#9a9a9a; --orca-border:#2f2f2f; --orca-input:#3a3a3a; --orca-accent:#262626; --orca-accent-foreground:#fff; --orca-destructive:#f87171 }
+  </style>`
+
+  const server = createServer(async (request, response) => {
+    const path = new URL(request.url!, 'http://x').pathname
+    if (path === '/events') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      pages.add(response)
+      request.on('close', () => pages.delete(response))
+      return
+    }
+    if (path.startsWith('/request/')) {
+      let body = ''
+      for await (const part of request) body += part
+      const gone = new AbortController()
+      response.on('close', () => gone.abort())
+      const reply = await Promise.resolve()
+        .then(() => {
+          const handler = handlers.get(path.slice(9))
+          if (!handler) throw Object.assign(new Error(path), { code: 'unknown_method' })
+          return handler(JSON.parse(body), { panel: { id: 'autopilot' }, signal: gone.signal })
+        })
+        .then((result) => (strict(result), { result }))
+        .then((reply) => reply, (error) => ({ error: { code: error.code, message: error.message } }))
+      response.end(JSON.stringify(reply))
+      return
+    }
+    const name = path === '/' ? 'panel.html' : path.slice(1)
+    try {
+      const text = readFileSync(join(src, name), 'utf8')
+      if (name.endsWith('.ts')) {
+        response.writeHead(200, { 'content-type': 'text/javascript' })
+        response.end(stripTypeScriptTypes(text))
+      } else {
+        response.writeHead(200, { 'content-type': name.endsWith('.css') ? 'text/css' : 'text/html' })
+        response.end(name === 'panel.html' ? text.replace('</title>', `</title>${shim}`) : text)
+      }
+    } catch {
+      response.writeHead(404).end()
+    }
+  })
+  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready))
+
+  const worker = await import(join(src, 'worker.ts'))
+  worker.default(orca)
+
+  self.url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`
+  self.close = async () => {
+    worker.deactivate()
+    for (const page of pages) page.end()
+    server.closeAllConnections()
+    server.close()
+    await Promise.all([...children].map((child) => new Promise((end) => child.once('close', end))))
+  }
+  return self
+}

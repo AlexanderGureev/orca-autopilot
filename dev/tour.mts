@@ -1,0 +1,162 @@
+// Walks the demo queue through the panel the way a person does and saves a picture of each state.
+//   node dev/tour.mts queue|question|return|accept|approval|failure|missing
+import { execFileSync } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { chromium, type Page } from 'playwright-core'
+import { speak } from '../src/text.ts'
+
+const route = process.argv[2] ?? 'question'
+const locale = process.env.LOCALE ?? 'en'
+const words = speak(locale)
+const root = resolve(import.meta.dirname, '..')
+const shots = join(root, 'dev/shots')
+mkdirSync(shots, { recursive: true })
+Object.assign(process.env, {
+  DEMO_ROOT: join('/tmp/orca-autopilot-tour', `${route}-${locale}`),
+  DEMO_PACE: route === 'question' || route === 'queue' ? '0.4' : '0.12',
+  ...(route === 'failure' && { DEMO_FAIL: 'impl' }),
+  ...(route === 'missing' && { AP: '/nowhere/ap' })
+})
+const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], queue: ['010', '011', '012', '013', '014'] }[route]!
+execFileSync(join(root, 'demo/reset'), ['--force', ...tasks])
+
+const { start } = await import('./harness.mts')
+const harness = await start()
+const browser = await chromium.launch({
+  executablePath: process.env.CHROME ?? join(homedir(), 'Library/Caches/ms-playwright/chromium_headless_shell-1260/chrome-headless-shell-mac-arm64/chrome-headless-shell')
+})
+const page: Page = await browser.newPage({ viewport: { width: 340, height: 600 }, deviceScaleFactor: 2 })
+const errors: string[] = []
+page.on('pageerror', (error) => errors.push(error.message))
+page.on('console', (line) => line.type() === 'error' && errors.push(line.text()))
+
+const began = Date.now()
+const say = (text: string) => console.log(`${route} ${((Date.now() - began) / 1000).toFixed(1)}s  ${text}`)
+const shot = async (name: string) => {
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate((one) => (document.documentElement.className = one), theme)
+    await page.screenshot({ path: join(shots, `${route}-${name}-${locale}-${theme}.png`) })
+  }
+  say(`${name}  ·  ${harness.bar?.text ?? 'no status item'}`)
+}
+const press = (name: string) => page.getByRole('button', { name, exact: true }).click()
+const wait = (text: string | RegExp, timeout = 15_000) => page.getByText(text).first().waitFor({ timeout })
+const steps = () => page.locator('[data-step] .label').allTextContents()
+const expect = (what: string, got: unknown, want: unknown) => {
+  if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}: ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`)
+}
+
+const routes: Record<string, () => Promise<void>> = {
+  async question() {
+    await wait(words.start)
+    await shot('queued')
+    await press(words.start)
+    await page.locator('.said').first().waitFor({ timeout: 15_000 })
+    await shot('running')
+
+    await wait('Import CSV only')
+    const draft = page.getByLabel(words.yourAnswer)
+    await draft.fill('CSV only.')
+    await page.waitForTimeout(1_000)
+    expect('draft', await draft.inputValue(), 'CSV only.')
+    await shot('asked')
+    await press(words.discuss)
+    await press(words.answer)
+    await draft.waitFor({ state: 'detached' })
+
+    await press(words.pause)
+    await wait(words.phase.paused)
+    await shot('paused')
+    await press(words.resume)
+    await page.getByText(words.phase.paused).waitFor({ state: 'detached' })
+    await wait(words.checked)
+    await shot('done')
+  },
+
+  async queue() {
+    await press(words.start)
+    await page.locator('.said').first().waitFor()
+    await shot('running')
+    await wait('Import CSV only')
+    await shot('asked')
+    await page.getByLabel(words.yourAnswer).fill('CSV only.')
+    await press(words.answer)
+    await page.getByLabel(words.yourAnswer).waitFor({ state: 'detached' })
+    await page.locator(`.task .mark[aria-label="${words.marks.done}"]`).first().waitFor({ timeout: 40_000 })
+    await page.locator('[data-step].run').first().waitFor()
+    await shot('progress')
+  },
+
+  async return() {
+    await press(words.start)
+    await page.locator('[data-task=J1]').click()
+    await wait(words.returns(1))
+    expect('steps', await steps(), ['impl', 'architecture', 'review', words.commit])
+    await shot('returned')
+  },
+
+  async accept() {
+    await press(words.start)
+    await wait(words.checked)
+    await press(words.merge('main'))
+    await shot('confirm')
+    await press(words.yesMerge)
+    await wait(words.merged('main'))
+    await shot('merged')
+
+    await press(words.add)
+    await page.locator('[data-pick="015"]').check()
+    await page.locator('[data-pick="014"]').check()
+    await shot('add')
+    await press(words.next)
+    await wait(words.willAdd)
+    await shot('preview')
+    await press(words.confirmAdd)
+    await wait(words.start)
+    await shot('queue')
+  },
+
+  async approval() {
+    await press(words.start)
+    await wait(words.approval)
+    await shot('asked')
+    await press(words.approve)
+    await wait(words.checked)
+    await press(words.screen)
+    await page.waitForTimeout(300)
+    const [method, params] = Object.values(harness.calls.filter((one) => /terminal.create/.test(one.method)).at(-1)!)
+    expect('screen', [method, / watch --run /.test(params.command)], ['terminal.create', true])
+  },
+
+  async failure() {
+    await press(words.start)
+    await wait(words.stepFailed('impl'))
+    await wait(words.phase.stopped)
+    await shot('stopped')
+  },
+
+  async missing() {
+    await wait(words.missing[0]!)
+    await shot('ap')
+  }
+}
+
+page.setDefaultTimeout(15_000)
+try {
+  await page.goto(harness.url)
+  await routes[route]!()
+  expect('page errors', errors, [])
+  expect('worker log', harness.logs, [])
+  say('OK')
+} catch (error) {
+  await page.screenshot({ path: join(shots, `${route}-failed.png`) })
+  say(`FAILED ${error}`)
+  console.log({ errors, logs: harness.logs })
+  process.exitCode = 1
+} finally {
+  if (process.env.CALLS) console.log(JSON.stringify(harness.calls.filter((one) => /create|launch/.test(one.method)), null, 1))
+  await browser.close()
+  await harness.close()
+}
