@@ -122,8 +122,12 @@ export interface Question {
   task: string
   kind: 'question' | 'approval'
   text: string
-  /** The candidate an approval is about. */
+  /** The commit an approval is about. */
   candidate?: { version: string; files: number; added: number; removed: number }
+  /** The criteria the owner checks, with their text from the spec unless it cannot be told for sure. */
+  criteria?: { numbers: number[]; text?: string }
+  /** What an approval is about besides a commit: a text to read, files and documents to open. */
+  subject?: Output[]
   /** The approval word for word, with its subject and exact revision. */
   details?: string
 }
@@ -191,6 +195,8 @@ export interface View {
   branch: string
   problem?: { code: string; message: string }
   run?: Run
+  /** A driver was started and has not shown itself yet. */
+  starting?: boolean
   /** The shown run is not the current one: the person picked it in the list. */
   picked?: boolean
   /** Other open runs of this project that wait for an answer. */
@@ -246,6 +252,8 @@ declare module 'orca' {
     'clipboard.write': { input: { text: string }; output: Reply }
     /** A piece of a result file in base64. */
     'file.read': { input: Target & { sha: string; from: number }; output: { data: string; size: number } | Failure }
+    /** Opens the commit an approval is about. */
+    'question.review': { input: Target; output: Reply }
     'result.review': { input: Target; output: Reply }
     'result.merge': { input: Target; output: Reply }
     'result.tidy': { input: Target; output: Reply }

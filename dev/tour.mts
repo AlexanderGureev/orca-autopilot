@@ -49,6 +49,8 @@ const misplaced = () => page.evaluate(() => {
   })
 })
 const shot = async (name: string) => {
+  // A pointer left on a button would stay in the picture.
+  await page.mouse.move(1, 300)
   expect(`icons in place on ${name}`, await misplaced(), [])
   for (const theme of ['light', 'dark']) {
     await page.evaluate((one) => (document.documentElement.className = one), theme)
@@ -273,10 +275,28 @@ const routes: Record<string, () => Promise<void>> = {
   async approval() {
     await press(words.start)
     await page.locator('[data-act=ask]').click()
-    await wait(/Accept criteria/)
+    await wait(words.accept)
+    await wait('src/order-notes.txt describes the finished feature.')
     await shot('asked')
+
+    // Both documents and the changes belong to the version under approval.
+    await press('015-order-notes.md')
+    await wait('A note can be added to an order.')
+    expect('header of the spec', await page.getByText('ownerCriteria').count(), 0)
+    await shot('spec')
+    await page.keyboard.press('Escape')
+    await press(words.look)
+    await page.locator('[data-act=look]:enabled').waitFor()
+    expect('version', harness.calls.filter((one) => one.method === 'workspace.create').map(({ params }) => [params.name, params.baseBranch]), [['version-015', 'main']])
+    expect('its changes', existsSync(join(process.env.DEMO_ROOT!, 'version-015/src/order-notes.txt')), true)
+
     await press(words.approve)
     await wait(words.checked)
+    await press(words.merge('main'))
+    await press(words.yesMerge)
+    await press(words.tidy)
+    await page.getByText(words.tidy).waitFor({ state: 'detached' })
+    expect('version folder', existsSync(join(process.env.DEMO_ROOT!, 'version-015')), false)
     await press(words.screen)
     await page.waitForTimeout(300)
     const [method, params] = Object.values(harness.calls.filter((one) => /terminal.create/.test(one.method)).at(-1)!)
@@ -396,6 +416,7 @@ const routes: Record<string, () => Promise<void>> = {
 
   async missing() {
     await wait(words.missing[0]!)
+    await page.getByRole('button', { name: words.toInstall[0] }).waitFor()
     await shot('ap')
   }
 }

@@ -16,7 +16,10 @@ export interface Stream {
   stop(): void
 }
 
-/** The configured command, or the managed installation when Orca has no shell PATH. */
+/**
+ * The configured command, or the managed installation when Orca has no shell PATH. Every start looks
+ * it up again: Autopilot may be installed after the plugin.
+ */
 export function resolve(command: string): string {
   const home = homedir()
   if (command) return command.startsWith('~/') ? join(home, command.slice(2)) : command
@@ -42,7 +45,7 @@ function unwrap(text: string): any {
 
 export function call(command: string, cwd: string, args: string[], input = ''): Promise<any> {
   return new Promise((done, fail) => {
-    const child = spawn(command, json(args), { cwd, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(resolve(command), json(args), { cwd, stdio: ['pipe', 'pipe', 'pipe'] })
     let out = ''
     let err = ''
     child.stdout.setEncoding('utf8').on('data', (part) => (out += part))
@@ -71,7 +74,7 @@ export function follow(
   onData: (data: any) => void,
   onEnd: () => void
 ): Stream {
-  const child = spawn(command, json(args), { cwd, stdio: ['ignore', 'pipe', 'ignore'] })
+  const child = spawn(resolve(command), json(args), { cwd, stdio: ['ignore', 'pipe', 'ignore'] })
   let rest = ''
   let stopped = false
   let ended = false

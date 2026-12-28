@@ -29,19 +29,25 @@ export function taskTitle(job: any): { key: string; name: string } {
 
 export const taskName = (job: any): string => Object.values(taskTitle(job)).filter(Boolean).join(' ')
 
+function label(job: any): string {
+  const { key, name } = taskTitle(job)
+  return /^\d+/.exec(key)?.[0] ?? (key || name)
+}
+
 /** The first and the last task of a run, by number where they have one. */
 function ends(summary: any): string[] {
-  const keys = summary.jobs.map((job: any) => {
-    const { key, name } = taskTitle(job)
-    return /^\d+/.exec(key)?.[0] ?? (key || name)
-  })
+  const keys = summary.jobs.map(label)
   const sorted = [...new Set<string>(keys)].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
   return [...new Set([sorted[0]!, sorted.at(-1)!])]
 }
 
+const branchName = (...parts: string[]) => parts.map((part) => part.replace(/[^\w-]+/g, '-')).join('-')
+
 /** The name of the workspace and branch for a result: result-010-014. */
-export const resultName = (summary: any): string =>
-  ['result', ...ends(summary)].map((part) => part.replace(/[^\w-]+/g, '-')).join('-')
+export const resultName = (summary: any): string => branchName('result', ...ends(summary))
+
+/** The same for the version of a task that waits for an approval: version-010. */
+export const versionName = (job: any): string => branchName('version', label(job))
 
 export function title(summary: any): string {
   if (!summary.jobs.length) return ''
@@ -129,12 +135,80 @@ export function activeTask(summary: any): string | undefined {
   return summary.counts.requests ? undefined : tasks(summary).find((task) => task.mark === 'run')?.id
 }
 
-// An approval names full commits and the commands to read them. The first line carries the decision.
-function approval(shown: any): Pick<Question, 'text' | 'candidate' | 'details'> {
-  const short = (text: string) => text.replace(/\b[0-9a-f]{40}\b/g, (sha) => sha.slice(0, 7))
+/** A document of the version under approval, by its Git object. */
+export interface Document {
+  file: string
+  sha: string
+  text: string
+}
+
+const ACCEPT = 'accept-criteria'
+
+/** The documents that an approval of criteria tells the owner to read, as Git names them. */
+export const documentNames = (shown: any): string[] => shown.subject !== ACCEPT ? []
+  : [...shown.message.matchAll(/ cat-file blob (['"]?)([0-9a-f]{40}:.+)\1$/gm)].map((match) => match[2])
+
+/**
+ * Items of a spec by their numbers, word for word. A spec numbers its requirements too, so only the
+ * section of criteria counts, or the only numbered section there is. Nobody should approve a wrong
+ * line: when the place is not clear, there is no text and the person reads the whole spec.
+ */
+export function criteria(spec: string, numbers: number[]): string | undefined {
+  const sections = [{ named: false, items: new Map<number, string[]>(), twice: false }]
+  let item: string[] | undefined
+  let fence = ''
+  for (const line of spec.replace(/^\+\+\+\r?\n[^]*?\n\+\+\+\r?\n/, '').split(/\r?\n/)) {
+    const section = sections.at(-1)!
+    const mark = /^ *(```+|~~~+)/.exec(line)?.[1]
+    if (mark && (!fence || mark.startsWith(fence))) fence = fence ? '' : mark
+    else if (!fence) {
+      const heading = /^(#{1,6})\s+(.*)/.exec(line)
+      const start = /^(\d+)[.)]\s/.exec(line)
+      if (heading) {
+        item = undefined
+        // Smaller headings only divide their section.
+        if (heading[1]!.length > 2) continue
+        sections.push({ named: heading[1] === '##' && /criteri|критери/i.test(heading[2]!), items: new Map(), twice: false })
+        continue
+      }
+      if (start) {
+        const number = Number(start[1])
+        section.twice ||= section.items.has(number)
+        section.items.set(number, (item = []))
+      } else if (/^\S/.test(line) && item?.at(-1) === '') item = undefined
+    }
+    item?.push(line)
+  }
+
+  const listed = sections.filter((one) => one.items.size)
+  const named = listed.filter((one) => one.named)
+  const [only, more] = named.length ? named : listed
+  if (!only || more || only.twice || !numbers.length || !numbers.every((one) => only.items.has(one))) return undefined
+  return numbers.map((one) => only.items.get(one)!.join('\n').trimEnd()).join('\n')
+}
+
+const short = (text: string) => text.replace(/\b[0-9a-f]{40}\b/g, (sha) => sha.slice(0, 7))
+
+/** What a person has to see before the answer: the criteria with their documents, or the approved value itself. */
+function subject(shown: any, summary: any, documents: Document[]): Pick<Question, 'criteria' | 'subject'> {
+  if (shown.subject === ACCEPT) {
+    const numbers = (/\[([\d, ]+)\]/.exec(shown.message)?.[1] ?? '').split(',').map(Number)
+    return {
+      criteria: { numbers, text: documents.map((one) => criteria(one.text, numbers)).find(Boolean) },
+      subject: documents.map(({ file, sha }) => ({ name: file, file, sha }))
+    }
+  }
+  const { value, artifact } = shown.inputs?.subject ?? {}
+  const kept = (summary.artifacts ?? []).some((one: any) => one.sha256 === artifact)
+  return { subject: outputs({ subject: value }, new Map(artifact ? [['subject', kept ? artifact : '']] : [])) }
+}
+
+// An approval names full commits and the commands to read them. They are in the details.
+function approval(shown: any, summary: any, documents: Document[]): Omit<Question, 'id' | 'jobId' | 'task' | 'kind'> {
   const change = shown.delivery
   return {
-    text: short(shown.message.split('\n')[0]),
+    text: short(shown.subject === ACCEPT ? shown.message.split('\n')[0] : shown.message),
+    ...subject(shown, summary, documents),
     candidate: change?.candidateSha && {
       version: short(change.candidateSha),
       files: change.filesChanged,
@@ -145,14 +219,14 @@ function approval(shown: any): Pick<Question, 'text' | 'candidate' | 'details'> 
   }
 }
 
-export function question(shown: any, summary: any): Question {
+export function question(shown: any, summary: any, documents: Document[] = []): Question {
   const job = summary.jobs.find((one: any) => one.jobId === shown.jobId)
   return {
     id: shown.requestId,
     jobId: shown.jobId,
     task: job ? taskName(job) : shown.nodeId,
     kind: shown.kind,
-    ...(shown.kind === 'approval' ? approval(shown) : { text: shown.message })
+    ...(shown.kind === 'approval' ? approval(shown, summary, documents) : { text: shown.message })
   }
 }
 

@@ -37,7 +37,7 @@ export function brief({ words, ap, project, path, branch, run, step, quoted }: A
     ].filter(Boolean).join(' '),
     run.tasks.length > 1 && run.tasks.slice(0, TASKS).map(line).concat(run.tasks.length > TASKS ? ['- …'] : []).join('\n'),
     step && say.step(step.name, step.task),
-    question && !step && `${say.question(question.task)}\n${question.text}`,
+    question && !step && [say.question(question.task), question.text, question.criteria?.text].filter(Boolean).join('\n'),
     failure && !step && `${say.failure(failure.step, failure.task)}${failure.reason ? `\n${failure.reason.slice(0, REASON)}` : ''}`,
     [
       say.read(path),

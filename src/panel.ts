@@ -63,6 +63,9 @@ const mark = (kind: Mark) =>
   `<svg class="mark" viewBox="0 0 14 14" fill="none" stroke-width="1.8" role="img" aria-label="${words.marks[kind]}">${shapes[kind]}</svg>`
 const button = (act: string, label: string, main = false, off = false) =>
   `<button type="button" class="button${main ? ' main' : ''}" data-act="${act}"${off || pending ? ' disabled' : ''}>${esc(label)}</button>`
+/** A page of the guide of Autopilot, in the browser. */
+const guide = ([label, url]: string[], main = false) =>
+  `<button type="button" class="button${main ? ' main' : ''}" data-link="${url}">${label}</button>`
 const blank = ([title, text]: string[], actions = '') =>
   `<div class="blank"><h2>${esc(title)}</h2><p>${esc(text)}</p>${actions && `<div class="actions">${actions}</div>`}</div>`
 
@@ -183,23 +186,27 @@ function card(): string {
   return mode.name === 'run' ? alerts() + about(view?.run) : ''
 }
 
+/** Starts a driver. It takes a moment to show itself, and until then there is nothing to press. */
+const driver = (act: string, label: string, main = false) =>
+  view?.starting ? button(act, words.starting, main, true) : button(act, label, main)
+
 function about(run: Run | undefined): string {
   if (!run) return ''
   if (run.question) {
-    const { task, text } = run.question
-    const gist = text.replace(/[#*`>|]/g, '').split('\n').map((line) => line.trim()).find(Boolean) ?? ''
+    const { task, text, criteria } = run.question
+    const gist = criteria ? words.accept : text.replace(/[#*`>|]/g, '').split('\n').map((line) => line.trim()).find(Boolean) ?? ''
     return `<button type="button" class="task alert" data-act="ask">${mark('ask')}<span class="name">${esc(short(task))}<small class="gist">${esc(gist)}</small></span></button>`
   }
   if (run.failure && run.phase !== 'done' && run.phase !== 'cancelled') {
     const { task, step, reason, again } = run.failure
     const actions = confirming === 'again'
       ? `<p class="quiet">${esc(words.confirmAgain(step))}</p><div class="actions">${button('again-now', words.again, true)}${button('cancel', words.cancel)}</div>`
-      : `<div class="actions">${agentButton(words.explain, true)}${again ? button('again', words.again) : ''}</div>`
+      : `<div class="actions">${agentButton(words.explain, true)}${again ? driver('again', words.again) : ''}</div>`
     return `<section class="card fail"><h2>${esc(words.stepFailed(step))}</h2><p class="quiet">${esc(short(task))}</p>${
       reason && folded(reason, 'reason', words.readMore, 240)}${actions}</section>`
   }
-  if (run.phase === 'queued') return `<div class="go">${button('start', words.start, true)}</div>`
-  if (run.phase === 'stopped') return `<div class="go">${button('resume', words.resume, true)}</div>`
+  if (run.phase === 'queued') return `<div class="go">${driver('start', words.start, true)}</div>`
+  if (run.phase === 'stopped') return `<div class="go">${driver('resume', words.resume, true)}</div>`
   if (run.result) {
     const { branch, complete, merged, folder, obstacle } = run.result
     // Once merged there is nothing to decide, so the result takes one line.
@@ -220,8 +227,15 @@ function about(run: Run | undefined): string {
 }
 
 function askText(ask: Question): string {
-  return `${folded(ask.text, ask.id, words.readMore, 500)}
-    ${ask.candidate ? `<p class="quiet">${words.version} ${esc(ask.candidate.version)} · ${changes(ask.candidate)}</p>` : ''}
+  const { criteria, subject = [], candidate } = ask
+  const section = (title: string, body: string) => `<section class="outcome"><h3>${title}</h3>${body}</section>`
+  // Without the spec at hand the words of Autopilot name the criteria and the commands to read them.
+  const accepts = criteria && subject.length > 0
+  return `${accepts ? `<div class="md"><p>${words.accept}</p></div>${section(words.toCheck, criteria.text
+      ? folded(criteria.text, 'criteria', words.readMore, 1_500) : `<p>${words.inSpec(criteria.numbers)}</p>`)}`
+      : folded(ask.text, ask.id, words.readMore, 500)}
+    ${candidate ? `<p class="quiet">${words.version} ${esc(candidate.version)} · ${changes(candidate)}</p><div class="actions">${button('look', words.look)}</div>` : ''}
+    ${subject.length ? section(accepts ? words.documents : words.subject, subject.map((one) => outputRows([one], 'subject-')).join('')) : ''}
     ${ask.details ? `<details data-key="exact"><summary>${words.details}</summary><pre>${esc(ask.details)}</pre></details>` : ''}`
 }
 
@@ -336,7 +350,8 @@ function taskRows(run: Run): string {
 function fileText(state: Extract<Mode, { name: 'file' }>): string {
   if (!state.bytes) return blank([words.loading, ''])
   if (state.text === undefined) return `<p class="quiet">${words.noPreview}</p>`
-  return /\.(md|markdown)$/i.test(state.file) ? folded(state.text, 'file', words.readMore, Infinity) : `<pre class="whole">${esc(state.text)}</pre>`
+  // The header of a spec is for programs.
+  return /\.(md|markdown)$/i.test(state.file) ? folded(state.text.replace(/^\+\+\+\r?\n[^]*?\n\+\+\+\r?\n/, ''), 'file', words.readMore, Infinity) : `<pre class="whole">${esc(state.text)}</pre>`
 }
 
 function runRows(rows: Row[]): string {
@@ -378,9 +393,9 @@ function list(): string {
   if (view.kind === 'problem') {
     const { code, message } = view.problem!
     const known = { missing: words.missing, outdated: words.outdated, tooNew: words.tooNew }[code]
-    return blank(known ?? [words.broken, message]) + others
+    return blank(known ?? [words.broken, message], code === 'missing' ? guide(words.toInstall, true) : '') + others
   }
-  if (view.kind === 'none') return blank(words.noProject) + others
+  if (view.kind === 'none') return blank(words.noProject, guide(words.toSetUp)) + others
   if (view.kind === 'reading') return blank([words.loading, '']) + others
   if (!view.run) return blank(words.empty, button('add', words.add, true)) + others
   return taskRows(view.run) + others
@@ -504,6 +519,16 @@ function rail(): void {
   inStep()
 }
 
+// The names may reach into the picture, so its sky stays dark as far as they go.
+function shade(): void {
+  const range = document.createRange()
+  const ends = [...document.querySelectorAll('[data-scene] :is(.title h1, .title .branch)')].map((one) => {
+    range.selectNodeContents(one)
+    return Math.min(range.getBoundingClientRect().right, one.getBoundingClientRect().right)
+  })
+  document.body.style.setProperty('--title', `${Math.max(0, ...ends)}px`)
+}
+
 // ---- motion
 
 const stage = scene($('scene') as HTMLCanvasElement)
@@ -573,6 +598,7 @@ function draw(): void {
   patch('foot', foot())
   $('note').textContent = note
   rail()
+  shade()
   inStep()
   celebrate()
 }
@@ -657,7 +683,8 @@ async function press(name: string): Promise<void> {
       return document.querySelector('main')!.scrollTo(0, 0)
     case 'leave':
       if (mode.name === 'file') {
-        mode = mode.back
+        // The question may have gone while its document was open.
+        mode = mode.back.name === 'ask' && !view?.run?.question ? { name: 'run' } : mode.back
         return draw()
       }
       if (mode.name === 'session') void request('session.close')
@@ -669,6 +696,7 @@ async function press(name: string): Promise<void> {
       const { node, attempt } = view!.session!
       return void (await request('session.open', { ...shown(), node, attempt: attempt + (name === 'attempt-next' ? 1 : -1) }))
     }
+    case 'look': return void (await ask(name, () => request('question.review', shown(), slow)))
     case 'review': return void (await ask(name, () => request('result.review', shown(), slow)))
     case 'tidy': return void (await ask(name, () => request('result.tidy', shown(), slow)))
     case 'merge':
@@ -912,7 +940,7 @@ orca.plugin.on('view', show)
 orca.settings.onDidChange(({ key }) => {
   if (key === 'language') void readLanguage()
 })
-new ResizeObserver(rail).observe($('list'))
+new ResizeObserver(() => (rail(), shade())).observe($('list'))
 setInterval(tick, 1_000)
 void readLanguage()
 void hold()

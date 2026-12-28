@@ -6,14 +6,15 @@ import { brief } from './brief.ts'
 import { AgentChoice, orcaCli, toClipboard } from './cli.ts'
 import { graph, type Graph } from './graph.ts'
 import type { Failure, Item, Question, Reply, Row, Run as RunView, Session, Target, View } from './protocol.ts'
-import { folder, isMerged, merge, obstacle, openFolder, readFile, spent, tidy, tips } from './results.ts'
+import { documents, folders, isMerged, merge, obstacle, openFolder, readFile, readObject, resultOf, spent, tidy, tips, type Version, versionOf } from './results.ts'
 import { asks, current, Follower, type Project, type Run, short, shown } from './runs.ts'
 import { SessionLog } from './sessions.ts'
 import { language, speak } from './text.ts'
-import { activeTask, hasResult, outputs, question, row, run as viewOf, taskName, taskOutputs, taskTitle, title } from './view.ts'
+import { activeTask, documentNames, hasResult, outputs, question, row, run as viewOf, taskName, taskOutputs, taskTitle, title } from './view.ts'
 
 const HOLD_MS = 100_000
 const HOLD_GAP_MS = 2_000
+const LOOK_MS = 3_000
 // Orca takes 200 posts in 10 seconds. A busy log would ask for more.
 const POST_GAP_MS = 80
 
@@ -31,7 +32,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   const drivers = new Map<string, string>()
   const screens = new Map<string, string>()
   const voices = new Map<string, { node: string; stream: Stream; text?: string }>()
-  let ap = resolve('')
+  /** As set in Orca. Empty for the installed one. */
+  let ap = ''
   let orcaLocale = Intl.DateTimeFormat().resolvedOptions().locale
   let words = speak(orcaLocale)
   let focused: string | undefined
@@ -41,7 +43,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let listing = false
   /** The task the person opened or closed (null) in a run. */
   let chosen: { run: string; task: string | null } | undefined
-  let asked: { id: string; question: Question } | undefined
+  let asked: { id: string; question: Question; shown: any } | undefined
   // The summary may still name a question for a moment after its answer.
   let answeredId: string | undefined
   let session: SessionLog | undefined
@@ -52,6 +54,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let busy = false
   let again = false
   let closed = false
+  const stopping = new AbortController()
 
   const runs = new Follower(orca, () => void refresh(), (project) =>
     project.id !== focused || !holds ? undefined : listing ? 'list' : 'run')
@@ -152,7 +155,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!run?.summary) return { kind: run ? 'reading' : 'empty', ...base, rows }
     const now = await shapeOf(project, run, at)
     return {
-      kind: 'run', ...base, rows, picked: run !== current(project), run: now, session: await sessionOf(project, run, now)
+      kind: 'run', ...base, rows, picked: run !== current(project), starting: runs.starting(project, run) || undefined,
+      run: now, session: await sessionOf(project, run, now)
     }
   }
 
@@ -210,7 +214,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const open = summary.attention.find((one: any) => one.requestId && one.requestId !== answeredId)?.requestId
     if (!open || run.row.closed) asked = undefined
     else if (asked?.id !== open) {
-      asked = { id: open, question: question(await call(ap, project.path, ['show', open, '--run', run.id]), summary) }
+      const shown = await call(ap, project.path, ['show', open, '--run', run.id])
+      // Without its documents the question still stands, and its details say how to read them.
+      const files = await documents(project, documentNames(shown)).catch((error) => (log('documents', error), []))
+      asked = { id: open, question: question(shown, summary, files), shown }
     }
 
     const job = openTask(run)
@@ -232,13 +239,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     failed = await failureOf(project, run).catch((error) => (log('failure', error), undefined))
 
     const merged = hasResult(summary) && (await isMerged(project, run, at))
-    const extra = merged ? await folder(orca, project, run) : undefined
+    const opened = merged ? await folders(orca, project, run) : []
+    const clean = await Promise.all(opened.map((one) => spent(project, one)))
     return viewOf(summary, {
       story,
       question: asked?.question,
       failure: failed,
       merged,
-      folder: extra && ((await spent(project, extra)) ? 'clean' : 'changed'),
+      folder: !opened.length ? undefined : clean.every(Boolean) ? 'clean' : 'changed',
       obstacle: hasResult(summary) && !merged ? await obstacle(project, run, at) : undefined,
       open: job && details ? { task: job, steps: shape.rows, outputs: taskOutputs(details.data, summary) } : undefined
     })
@@ -327,13 +335,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   // The driver lives in an Orca terminal, so neither a plugin reload nor the panel can end it.
-  async function drive(project: Project, run: Run, args: string[]): Promise<void> {
-    drivers.set(run.id, await terminal(project, args))
-    runs.expect(project)
+  async function drive(project: Project, run: Run, args: string[], cursor?: number): Promise<void> {
+    runs.expect(project, run, cursor)
+    try {
+      drivers.set(run.id, await terminal(project, args))
+    } catch (error) {
+      project.expected = undefined
+      throw error
+    }
+  }
+
+  // The driver needs a moment, and a second press must not open a second terminal.
+  async function launch(project: Project, run: Run, args: string[]): Promise<void> {
+    if (!runs.starting(project, run)) await drive(project, run, args, run.summary.cursor)
   }
 
   async function terminal(project: Project, args: string[]): Promise<string> {
-    const command = [ap, ...args].map(quoted).join(' ')
+    const command = [resolve(ap), ...args].map(quoted).join(' ')
     const opened = await orca.host.call('terminal.create', { workspaceId: project.id, title: 'Autopilot', command })
     return opened.terminalId
   }
@@ -375,13 +393,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (project) void runs.check(project)
       void refresh()
     }
+    // A project may get its autopilot.toml while the panel says that it has none.
+    const look = setInterval(() => {
+      if (!inFocus()) void runs.discover().catch((error) => log('projects', error))
+    }, LOOK_MS)
     await new Promise<void>((end) => {
       const timer = setTimeout(end, HOLD_MS)
-      signal.addEventListener('abort', () => {
+      for (const one of [signal, stopping.signal]) one.addEventListener('abort', () => {
         clearTimeout(timer)
         end()
       })
     })
+    clearInterval(look)
     setTimeout(() => {
       holds--
       if (holds) return
@@ -449,9 +472,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('run.continue', (target) =>
     act(target, async (project, run) => {
       if (run.summary.live) await call(ap, project.path, ['resume', '--run', run.id])
-      else await drive(project, run, ['resume', '--run', run.id])
+      else await launch(project, run, ['resume', '--run', run.id])
     }))
-  orca.panels.handle('run.start', (target) => act(target, (project, run) => drive(project, run, ['run'])))
+  orca.panels.handle('run.start', (target) => act(target, (project, run) => launch(project, run, ['run'])))
   orca.panels.handle('run.screen', (target) => act(target, screen))
 
   orca.panels.handle('run.offer', async ({ node, ...target }) => {
@@ -468,17 +491,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   orca.panels.handle('run.again', ({ node, token, ...target }) =>
     act(target, async (project, run) => {
-      if (!token) return drive(project, run, ['resume', '--run', run.id])
+      if (!token) return launch(project, run, ['resume', '--run', run.id])
       const args = ['retry', '--run', run.id, '--confirm', token]
       if (run.summary.live) await call(ap, project.path, [...args, '--', node])
-      else await drive(project, run, [...args, '--', node])
+      else await launch(project, run, [...args, '--', node])
     }))
 
   async function briefOf(project: Project, run: Run, key?: string): Promise<string> {
     const now = await shapeOf(project, run, hasResult(run.summary) ? await tips(project) : new Map())
     const step = key === undefined ? undefined : partOf(key)
     return brief({
-      words, ap: quoted(ap), quoted, project: project.name, path: project.path, branch: project.branch, run: now,
+      words, ap: quoted(resolve(ap)), quoted, project: project.name, path: project.path, branch: project.branch, run: now,
       step: step && { name: step.name || words[step.row.kind === 'merge' ? 'merging' : 'commit'], task: taskName(run.summary.jobs.find((one: any) => one.jobId === now.open!.task)), node: shape.logs.get(key!)!.at(-1)!.node }
     })
   }
@@ -507,7 +530,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const facts = await briefOf(project, run, node)
       const step = node === undefined ? undefined : partOf(node)
       const task = step ? words.helpStep(step.name || words[step.row.kind === 'merge' ? 'merging' : 'commit'])
-        : asked ? words.helpAnswer : run.row.closed ? words.helpPast : failed ? words.helpFailure : words.helpNow
+        : asked ? (asked.question.kind === 'approval' ? words.helpApprove : words.helpAnswer) : run.row.closed ? words.helpPast : failed ? words.helpFailure : words.helpNow
       const { chosen: agent } = await agents.list()
       if (!agent) throw new ApError('no_agent', 'Orca found no installed agent')
       // The way a new agent tab opens: a chat or a terminal, as the person set in Orca.
@@ -520,21 +543,29 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('agents.tuning', async ({ agent }) => plain(await agents.tuning(agent)))
   orca.panels.handle('agents.tune', async ({ agent, model, effort }) => plain(await agents.tune(agent, model, effort)))
 
-  orca.panels.handle('result.review', (target) =>
+  async function review(project: Project, version: Version): Promise<void> {
+    const workspaceId = await openFolder(orca, project, version)
+    await orca.host.call('workspace.open', { workspaceId })
+    await orca.host.call('commands.run', { action: 'sidebar.sourceControl.toggle' })
+  }
+  orca.panels.handle('question.review', (target) =>
     act(target, async (project, run) => {
-      const workspaceId = await openFolder(orca, project, run)
-      await orca.host.call('workspace.open', { workspaceId })
-      await orca.host.call('commands.run', { action: 'sidebar.sourceControl.toggle' })
+      const version = asked && (await versionOf(project, run, asked.shown))
+      if (!version) throw new ApError('stale_request', 'The question has no version to show')
+      await review(project, version)
     }))
+  orca.panels.handle('result.review', (target) =>
+    act(target, async (project, run) => review(project, await resultOf(project, run))))
   orca.panels.handle('result.merge', (target) => act(target, merge))
   orca.panels.handle('result.tidy', (target) => act(target, (project, run) => tidy(orca, project, run)))
 
   orca.panels.handle('file.read', async ({ sha, from, ...target }) => {
     const project = aimed(target)
     const file = project && shown(project)?.summary?.artifacts?.find((one: any) => one.sha256 === sha)
-    if (!file) return moved()
+    const document = project && asked?.question.criteria && asked.question.subject!.some((one) => one.sha === sha)
+    if (!file && !document) return moved()
     try {
-      return await readFile(file.path, from)
+      return document ? await readObject(project, sha, from) : await readFile(file.path, from)
     } catch (error) {
       return refuse('no_file', error instanceof Error ? error.message : String(error))
     }
@@ -603,7 +634,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function start(): Promise<void> {
     await readLanguage()
-    ap = resolve(String((await orca.settings.get('command')) ?? ''))
+    ap = String((await orca.settings.get('command')) ?? '')
     runs.command = ap
     runs.clear()
     focused = undefined
@@ -613,6 +644,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   stopAll = () => {
     closed = true
+    stopping.abort()
     settings.dispose()
     runs.stop()
     session?.stop()

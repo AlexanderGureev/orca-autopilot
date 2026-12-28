@@ -1,7 +1,7 @@
 // Orca's stand-in host refuses undeclared access and wrong parameters. dev/tour.mts covers the
 // behaviour with the real ap, but its host accepts any call.
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
@@ -69,7 +69,9 @@ test('shows the queue of the focused branch and starts it in a terminal', async 
   assert.deepEqual(view.others, [{ id: 'w3', name: 'docs' }])
   assert.deepEqual(view.run.tasks, [{ id: 'J1', key: '010', name: 'export', mark: 'wait', after: [], agents: [] }])
 
-  assert.deepEqual(await worker.request('run.start', { project: 'w1', run }), { ok: true })
+  // The driver has not shown itself yet, so the second press opens no second terminal.
+  for (const _ of [1, 2]) assert.deepEqual(await worker.request('run.start', { project: 'w1', run }), { ok: true })
+  assert.equal(((await worker.request('view.get', { locale: 'en' })) as any).starting, true)
   // Orca's default agent until the person picks another. A pick of the default is not saved.
   const launched = () => readFileSync(log, 'utf8').split('\n').filter((line) => line.startsWith('agent launch')).at(-1)
   assert.deepEqual(await worker.request('run.discuss', { project: 'w1', run }), { ok: true })
@@ -145,4 +147,43 @@ test('opens a result in the folder it already has and leaves edited folders alon
   const reply = await worker.request('result.tidy', target)
   assert.equal(!reply.ok && reply.code, 'changed')
   assert.deepEqual(worker.refusals, [])
+})
+
+test('finds Autopilot and a project that come after the plugin', async () => {
+  const path = project(replies)
+  rmSync(join(path, 'autopilot.toml'))
+  // Whoever runs the tests has Autopilot already.
+  const { HOME, PATH } = process.env
+  Object.assign(process.env, { HOME: join(path, 'home'), PATH: '/usr/bin:/bin' })
+  mkdirSync(join(path, 'home/.local/bin'), { recursive: true })
+  const host = mockHost({
+    settings: { command: '' },
+    results: {
+      'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'shop', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'w1', kind: 'worktree', name: 'shop', project: 'shop', projectId: 'p1', path, branch: 'main', hostId: 'local' }],
+        truncated: false
+      }
+    }
+  })
+  try {
+    worker = await mountWorker(main, { host })
+    void worker.request('panel.hold').catch(() => {})
+    const until = async (kind: string) => {
+      let view: any
+      for (let i = 0; i < 100 && view?.kind !== kind; i++) {
+        view = await worker.request('view.get', { locale: 'en' })
+        await new Promise((next) => setTimeout(next, 100))
+      }
+      assert.equal(view.kind, kind)
+      return view
+    }
+    await until('none')
+    writeFileSync(join(path, 'autopilot.toml'), '')
+    assert.equal((await until('problem')).problem.code, 'missing')
+    writeFileSync(join(path, 'home/.local/bin/autopilot'), '#!/bin/sh\ncat "$PWD/$1.json"\n', { mode: 0o755 })
+    await until('run')
+  } finally {
+    Object.assign(process.env, { HOME, PATH })
+  }
 })

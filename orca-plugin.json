@@ -8,7 +8,7 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "The Autopilot panel beside an agent: the queue, a question from an agent and the checked result"
+    "alt": "Three states of the Autopilot panel: the queue at work, a question from an agent and the checked result"
   },
   "homepage": "https://github.com/AlexanderGureev/autopilot",
   "engines": {

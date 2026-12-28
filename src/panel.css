@@ -66,9 +66,12 @@ header:empty, footer:empty { display: none; }
 
 /* The workshop behind the title. Its rock is dark in both themes, so the words on it are always light. */
 .scene { display: none; position: absolute; inset: 0 0 auto; height: 116px; overflow: hidden; pointer-events: none;
-  background: radial-gradient(70% 130% at 72% 70%, #23130c, #0d0908 75%); mask-image: linear-gradient(#000 64%, transparent); }
+  isolation: isolate; background: radial-gradient(70% 130% at 72% 70%, #23130c, #0d0908 75%); mask-image: linear-gradient(#000 64%, transparent); }
 /* In a narrow panel the words come first. */
 .scene::after { content: '' / ''; position: absolute; inset: 0; background: linear-gradient(90deg, #0d0908 120px, transparent 210px); }
+/* A long name reaches further, but only under the title: the line below it keeps its light. */
+.scene::before { content: '' / ''; position: absolute; z-index: 1; inset: 0 0 auto; height: 58px; mask-image: linear-gradient(#000 62%, transparent);
+  background: linear-gradient(90deg, #0d0908 var(--title), transparent calc(var(--title) + 48px)); }
 body:has(.back) .scene::after { background: linear-gradient(90deg, #0d0908 230px, transparent 340px); }
 [data-scene] .scene { display: block; }
 .scene canvas { position: absolute; top: 0; right: 0; width: 304px; height: 112px; mix-blend-mode: screen; transition: filter .8s;
@@ -135,7 +138,8 @@ button.step:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-a
 
 [data-mode='ask'] #list, [data-mode='session'] #list, [data-mode='file'] #list { padding: 4px 8px; }
 [data-mode='ask'] #list { font-size: 13.5px; }
-[data-mode='ask'] .md > p:first-child { color: var(--strong); font-size: 15px; font-weight: 600; line-height: 1.4; }
+[data-mode='ask'] section.outcome { margin: 12px 0; font-size: 13px; }
+[data-mode='ask'] #list > .md > p:first-child { color: var(--strong); font-size: 15px; font-weight: 600; line-height: 1.4; }
 [data-mode='ask'] footer { display: block; padding: 12px 16px; }
 [data-mode='session'] .totals .time { color: var(--strong); }
 [data-mode='session'] .title + .totals { margin-top: 3px; }
@@ -185,7 +189,7 @@ th, td { padding: 5px 10px 5px 0; border-bottom: 1px solid var(--line); text-ali
 .acts ul { margin: 6px 0 0; padding: 0; list-style: none; font: 11.5px/1.5 var(--orca-font-mono, ui-monospace, monospace); }
 pre.whole { max-height: none; margin: 0; }
 .entry.command { margin-bottom: 10px; color: var(--quiet); font: 11.5px/1.5 var(--orca-font-mono, ui-monospace, monospace); overflow-wrap: anywhere; }
-.entry h3, .outcome h3 { margin: 0 0 6px; color: var(--quiet); font-size: 12px; font-weight: 400; }
+.entry > h3, .outcome > h3 { margin: 0 0 6px; color: var(--quiet); font-size: 12px; font-weight: 400; }
 .entry.outcome { padding-top: 12px; border-top: 1px solid var(--line); }
 .output + .output { margin-top: 10px; }
 .output .quiet { margin-bottom: 1px; }

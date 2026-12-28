@@ -37,8 +37,8 @@ export interface Project {
   picked?: string
   problem?: ApError
   checking?: boolean
-  /** A driver was started and has not shown itself until then. */
-  expected?: number
+  /** A driver was started for a run that stood at this cursor. It has until then to show itself. */
+  expected?: { run: string; cursor?: number; until: number }
   timer?: ReturnType<typeof setTimeout>
 }
 
@@ -166,7 +166,8 @@ export class Follower {
   private schedule(project: Project): void {
     clearTimeout(project.timer)
     if (this.stopped || this.projects.get(project.id) !== project) return
-    if (project.expected && (Date.now() > project.expected || shown(project)?.summary?.live)) project.expected = undefined
+    const { expected } = project
+    if (expected && (Date.now() > expected.until || project.runs.get(expected.run)?.summary?.live)) project.expected = undefined
     project.timer = setTimeout(() => void this.check(project), project.expected ? SOON_MS : this.watched(project) ? NEAR_MS : FAR_MS)
   }
 
@@ -183,9 +184,19 @@ export class Follower {
     return run.story
   }
 
-  /** Looks more often until the driver that was just started works. */
-  expect(project: Project): void {
-    project.expected = Date.now() + START_MS
+  /**
+   * Looks more often until the driver that was just started works. With a cursor, any new event of the
+   * run also tells that it has started.
+   */
+  expect(project: Project, run: Run, cursor?: number): void {
+    project.expected = { run: run.id, cursor, until: Date.now() + START_MS }
+  }
+
+  /** Whether a driver is on its way, so another one would only find the run taken. */
+  starting(project: Project, run: Run): boolean {
+    const { expected } = project
+    return !!expected && expected.run === run.id && Date.now() < expected.until && !run.summary.live
+      && (expected.cursor === undefined || expected.cursor === run.summary.cursor)
   }
 
   private forget(project: Project): void {
