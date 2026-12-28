@@ -34,7 +34,7 @@ function when(at: number, locale: string, now = Date.now()): string {
 }
 
 const en = {
-  noProject: ['No Autopilot here', 'The project needs an autopilot.toml file in its root.'],
+  noProject: ['No Autopilot here yet', 'Add an autopilot.toml file to the root of the project, and its tasks will show up here.'],
   empty: ['The queue is empty', 'Add tasks and they will show up here.'],
   missing: ['ap is not found', 'Install Autopilot and this panel will find it. Another path to ap goes into the settings of this plugin in Orca.'],
   toInstall: ['How to install', 'https://github.com/AlexanderGureev/autopilot#first-run'],
@@ -89,6 +89,16 @@ const en = {
   no: 'no',
   askStep: 'Ask about this step',
   chooseAgent: 'Choose an agent',
+  crew: 'Agents',
+  changeAgent: (step: string, name: string) => `Change the agent of ${step}, now ${name}`,
+  keepAgent: 'Remember for the next runs',
+  crewNow: 'Counts from the next call. A step at work is finished by the agent that has started it.',
+  crewNext: 'For the next runs of this project. autopilot.toml stays as it is.',
+  noCrew: ['Nobody to change', 'No step here calls an agent, or an older Autopilot has started this run.'],
+  asInProject: 'as in the project',
+  tuneAgent: 'Model and effort',
+  thenAgent: (name: string) => `then ${name}`,
+  refusedAgent: (agent: string, step: string) => `${step} did not get ${agent}`,
   byDefault: 'default in Orca',
   toQueue: 'Queue',
   settings: 'Settings',
@@ -162,7 +172,19 @@ const en = {
   next: 'Next',
   confirmAdd: 'Add',
 
-  waiting: 'Need an answer',
+  board: 'All projects',
+  needs: 'Need you',
+  works: 'At work',
+  takes: 'Ready to take',
+  calm: 'Quiet',
+  counted: (name: string, count: number) => `${name}: ${count}`,
+  noNeeds: 'Nothing needs you',
+  elsewhere: 'Other projects need you',
+  openProject: 'Open in Orca',
+  andMore: (names: string[], more: number) => `${names.join(', ')}${more ? ` and ${more} more` : ''}`,
+  projects: (count: number) => `${count} ${count === 1 ? 'project' : 'projects'}`,
+  haltedAt: (ready: number, total: number) => `Stopped, ${ready} of ${total} done`,
+  noTasks: 'the queue is empty',
   wentWrong: 'That did not work',
   errors: {
     dirty: 'The project folder has uncommitted changes. Commit or remove them and try again.',
@@ -172,6 +194,7 @@ const en = {
     changed: 'The review folder has changes of yours. Delete it yourself when you are done.',
     diverged: 'The branch has moved on, so the result needs a real merge.',
     no_agent: 'Orca found no installed agent.',
+    noCrew: 'Agents can be changed with Autopilot 1.6.2 or later. Run ap update.',
     no_project: 'Orca does not know the project of this folder.',
     moved: 'The run has changed meanwhile. Check the screen and repeat.',
     version_conflict: 'The step has changed meanwhile. Check it and repeat.',
@@ -179,7 +202,10 @@ const en = {
     no_file: 'Autopilot no longer keeps this file.'
   } as Record<string, string>,
 
-  bar: { asks: 'needs an answer', stopped: 'stopped', of: (ready: number, total: number) => `${ready} of ${total}` },
+  bar: {
+    asks: 'needs an answer', stopped: 'stopped', of: (ready: number, total: number) => `${ready} of ${total}`,
+    counts: (needs: number, works: number) => [needs && `need you: ${needs}`, works && `at work: ${works}`].filter(Boolean).join(' · ')
+  },
   /** What the agent does first. The facts of the run follow. */
   helpAnswer: 'An agent in an Autopilot run asked a question. Help me choose the answer: explain the options and what follows from them.',
   helpApprove: 'An Autopilot run waits for my approval. Help me decide: check the version against what I have to approve and name the risks.',
@@ -203,7 +229,7 @@ const en = {
 export type Words = typeof en
 
 const ru: Words = {
-  noProject: ['Здесь нет Autopilot', 'В корне проекта нужен файл autopilot.toml.'],
+  noProject: ['Здесь пока нет Autopilot', 'Добавьте autopilot.toml в корень проекта, и его задачи появятся здесь.'],
   empty: ['Очередь пуста', 'Добавьте задачи, и они появятся здесь.'],
   missing: ['Не найден ap', 'Установите Autopilot, и панель сама его найдёт. Другой путь к ap укажите в настройках этого плагина в Orca.'],
   toInstall: ['Как установить', 'https://github.com/AlexanderGureev/autopilot/blob/main/README.ru.md#первый-запуск'],
@@ -263,6 +289,16 @@ const ru: Words = {
   no: 'нет',
   askStep: 'Спросить о шаге',
   chooseAgent: 'Выбрать агента',
+  crew: 'Агенты',
+  changeAgent: (step, name) => `Сменить агента шага ${step}, сейчас ${name}`,
+  keepAgent: 'Запомнить для следующих запусков',
+  crewNow: 'Действует со следующего вызова. Начатый шаг закончит прежний агент.',
+  crewNext: 'Для следующих запусков этого проекта. autopilot.toml не меняется.',
+  noCrew: ['Менять некого', 'Здесь нет шагов с агентами, или запуск начат прошлой версией Autopilot.'],
+  asInProject: 'как в проекте',
+  tuneAgent: 'Модель и effort',
+  thenAgent: (name) => `дальше ${name}`,
+  refusedAgent: (agent, step) => `Не удалось поставить ${agent} на ${step}`,
   byDefault: 'по умолчанию в Orca',
   toQueue: 'Очередь',
   settings: 'Настройки',
@@ -340,7 +376,23 @@ const ru: Words = {
   next: 'Дальше',
   confirmAdd: 'Добавить',
 
-  waiting: 'Ждут ответа',
+  board: 'Все проекты',
+  needs: 'Ждут вас',
+  works: 'Работают',
+  takes: 'Можно забрать',
+  calm: 'Спокойно',
+  counted: (name, count) => `${name}: ${count}`,
+  noNeeds: 'От вас ничего не нужно',
+  elsewhere: 'Ждут вас в других проектах',
+  openProject: 'Открыть в Orca',
+  andMore: (names, more) => `${names.join(', ')}${more ? ` и ещё ${more}` : ''}`,
+  projects: (count) => {
+    const tail = count % 100
+    const last = count % 10
+    return `${count} ${tail > 10 && tail < 15 ? 'проектов' : last === 1 ? 'проект' : last > 1 && last < 5 ? 'проекта' : 'проектов'}`
+  },
+  haltedAt: (ready, total) => `Остановлено, готово ${ready} из ${total}`,
+  noTasks: 'очередь пуста',
   wentWrong: 'Не получилось',
   errors: {
     dirty: 'В папке проекта есть незакоммиченные изменения. Закоммитьте или уберите их и повторите.',
@@ -350,6 +402,7 @@ const ru: Words = {
     changed: 'В папке просмотра есть ваши изменения. Удалите её сами, когда закончите.',
     diverged: 'Ветка ушла вперёд, без слияния результат не влить.',
     no_agent: 'Orca не нашла установленных агентов.',
+    noCrew: 'Менять агентов умеет Autopilot 1.6.2 и новее. Выполните ap update.',
     no_project: 'Orca не знает проект этой папки.',
     moved: 'Запуск за это время сменился. Проверьте экран и повторите.',
     version_conflict: 'Шаг за это время изменился. Проверьте его и повторите.',
@@ -357,7 +410,10 @@ const ru: Words = {
     no_file: 'Autopilot больше не хранит этот файл.'
   },
 
-  bar: { asks: 'нужен ответ', stopped: 'остановлено', of: (ready, total) => `${ready} из ${total}` },
+  bar: {
+    asks: 'нужен ответ', stopped: 'остановлено', of: (ready, total) => `${ready} из ${total}`,
+    counts: (needs, works) => [needs && `ждут: ${needs}`, works && `работают: ${works}`].filter(Boolean).join(' · ')
+  },
   helpAnswer: 'Агент в запуске Autopilot задал вопрос. Помоги мне выбрать ответ: объясни варианты и последствия.',
   helpApprove: 'Запуск Autopilot ждёт моего согласования. Помоги решить: сверь версию с тем, что я согласую, и назови риски.',
   helpPast: 'Разбери завершённый запуск Autopilot: что сделано, что возвращали на доработку и на что обратить внимание в результате.',

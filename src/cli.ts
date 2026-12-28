@@ -46,11 +46,12 @@ type Tuned = Record<string, { model: string; effort?: string; name: string }>
 type Settings = Pick<OrcaWorkerApi['settings'], 'get' | 'set'>
 
 const FRESH_MS = 600_000
+const ORCA_NAMES: Record<string, string> = { agy: 'antigravity' }
 
 /** The agent a person discusses a run with. The choice lives in the settings of the plugin. */
 export class AgentChoice {
   private settings: Settings
-  private models = new Map<string, { at: number; models: Tuning['models'] }>()
+  private known = new Map<string, { at: number; models: Tuning['models'] }>()
 
   constructor(settings: Settings) {
     this.settings = settings
@@ -101,12 +102,17 @@ export class AgentChoice {
     return [...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : [])]
   }
 
+  /** What an agent of Autopilot can run on. Orca knows some of them by other names. */
+  models(executor: string): Promise<Tuning['models']> {
+    return this.modelsOf(ORCA_NAMES[executor] ?? executor)
+  }
+
   private async tuned(): Promise<Tuned> {
     return ((await this.settings.get('tuned')) ?? {}) as Tuned
   }
 
   private async modelsOf(agent: string): Promise<Tuning['models']> {
-    const known = this.models.get(agent)
+    const known = this.known.get(agent)
     if (known && Date.now() - known.at < FRESH_MS) return known.models
     // Not every agent can list its models.
     const { models: found } = await orcaCli('agent', 'models', '--agent', agent).catch(() => ({ models: [] }))
@@ -116,7 +122,7 @@ export class AgentChoice {
       byDefault: !!one.isDefault,
       efforts: (one.efforts ?? []).map((effort: any) => ({ id: effort.value, name: effort.label ?? effort.value }))
     }))
-    if (models.length) this.models.set(agent, { at: Date.now(), models })
+    if (models.length) this.known.set(agent, { at: Date.now(), models })
     return models
   }
 }

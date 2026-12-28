@@ -7,9 +7,9 @@ use JSON::PP;
 
 my $codex = shift(@ARGV) eq 'codex';
 if (grep { $_ eq '--help' } @ARGV) {
-    print map { "  $_\n" } $codex ? ('--json', '--output-schema <FILE>', 'resume [SESSION_ID]')
+    print map { "  $_\n" } $codex ? ('--json', '--output-schema <FILE>', 'resume [SESSION_ID]', '-c, --config <key=value>', '-m, --model <MODEL>')
         : ('--print', '--output-format <format>  (choices: "text", "json", "stream-json")',
-           '--verbose', '--json-schema <schema>', '--resume <id>');
+           '--verbose', '--json-schema <schema>', '--resume <id>', '--model <model>', '--effort <level>');
     exit;
 }
 

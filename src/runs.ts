@@ -7,6 +7,7 @@ import { ApError, call, follow, type Stream } from './ap.ts'
 import { newStory, type Story, tell } from './story.ts'
 
 const NEAR_MS = 3_000
+const BOARD_MS = 10_000
 const FAR_MS = 30_000
 // A driver takes a moment to start, and the person who started it is looking.
 const SOON_MS = 400
@@ -37,6 +38,8 @@ export interface Project {
   picked?: string
   problem?: ApError
   checking?: boolean
+  /** A new run has to be noticed at once even while nobody looks. */
+  soon?: boolean
   /** A driver was started for a run that stood at this cursor. It has until then to show itself. */
   expected?: { run: string; cursor?: number; until: number }
   timer?: ReturnType<typeof setTimeout>
@@ -46,7 +49,7 @@ export const short = (branch: string | null | undefined) => (branch ?? '').repla
 const known = (error: unknown) => (error instanceof ApError ? error : new ApError('reply', String(error)))
 
 /** Every worktree of a repository lists the runs of all branches. */
-const own = (project: Project, run: Run) => !run.row.branch || short(run.row.branch) === project.branch
+export const own = (project: Project, run: Run) => !run.row.branch || short(run.row.branch) === project.branch
 
 export function current(project: Project): Run | undefined {
   const runs = [...project.runs.values()].filter((run) => own(project, run))
@@ -60,19 +63,30 @@ export const shown = (project: Project): Run | undefined =>
 
 export const asks = (run: Run): boolean => !run.row.closed && run.summary?.counts.requests > 0
 
+/** What of a project is on screen: all its runs, one run, or its line among all projects. */
+export type Watched = 'list' | 'run' | 'board' | undefined
+
 export class Follower {
   readonly projects = new Map<string, Project>()
   command = ''
   private stopped = false
   private orca: OrcaWorkerApi
   private changed: () => void
-  private watched: (project: Project) => 'list' | 'run' | undefined
+  private watched: (project: Project) => Watched
+  private settle: (project: Project) => Promise<{ changed: Run[]; soon: boolean }>
 
-  /** `watched` says what of the project is on screen now. */
-  constructor(orca: OrcaWorkerApi, changed: () => void, watched: (project: Project) => 'list' | 'run' | undefined) {
+  /**
+   * `watched` says what of the project is on screen now. `settle` prepares the runs that have just
+   * appeared, names those it changed and asks to look for new ones sooner.
+   */
+  constructor(
+    orca: OrcaWorkerApi, changed: () => void, watched: (project: Project) => Watched,
+    settle: (project: Project) => Promise<{ changed: Run[]; soon: boolean }>
+  ) {
     this.orca = orca
     this.changed = changed
     this.watched = watched
+    this.settle = settle
   }
 
   async discover(): Promise<void> {
@@ -112,6 +126,9 @@ export class Follower {
       for (const [id, run] of before) if (!project.runs.has(id)) run.stream?.stop()
       project.problem = undefined
       await this.read(project)
+      const { changed, soon } = await this.settle(project)
+      project.soon = soon
+      for (const run of changed) await this.status(project, run)
     } catch (error) {
       project.problem = known(error)
     }
@@ -127,7 +144,7 @@ export class Follower {
     const onScreen = shown(project)
     const queue = [...project.runs.values()].filter((run) => {
       if (run.stream || (run.row.closed && run.summary?.runId && !run.summary.active)) return false
-      return all || run === onScreen || (!run.row.closed && own(project, run))
+      return all || run === onScreen || (!run.row.closed && (own(project, run) || this.lost(run)))
     })
     const reader = async () => {
       for (let run = queue.shift(); run; run = queue.shift()) {
@@ -136,6 +153,11 @@ export class Follower {
       }
     }
     await Promise.all(Array.from({ length: READERS }, reader))
+  }
+
+  /** The branch of the run is in no workspace any more, but its questions still wait. */
+  private lost(run: Run): boolean {
+    return ![...this.projects.values()].some((one) => own(one, run) && one.runs.has(run.id))
   }
 
   private async status(project: Project, run: Run): Promise<void> {
@@ -168,7 +190,9 @@ export class Follower {
     if (this.stopped || this.projects.get(project.id) !== project) return
     const { expected } = project
     if (expected && (Date.now() > expected.until || project.runs.get(expected.run)?.summary?.live)) project.expected = undefined
-    project.timer = setTimeout(() => void this.check(project), project.expected ? SOON_MS : this.watched(project) ? NEAR_MS : FAR_MS)
+    const watched = this.watched(project)
+    const pause = project.expected ? SOON_MS : project.soon || (watched && watched !== 'board') ? NEAR_MS : watched ? BOARD_MS : FAR_MS
+    project.timer = setTimeout(() => void this.check(project), pause)
   }
 
   /** Reads what the event log has gained since the last time. */

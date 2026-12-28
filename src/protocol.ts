@@ -29,6 +29,12 @@ export interface StepRow {
   name: string
   /** The agent or the program. */
   who: string
+  /** The name of the agent in the project, when it differs from its program. */
+  alias?: string
+  /** The agent of the next call, once it is another one than works now. */
+  next?: Pick<Hand, 'name' | 'executor'>
+  /** The operation behind a step whose agent can still be changed. */
+  operation?: string
   mark: Mark
   lane: number
   /** Indexes of the rows this one follows. */
@@ -116,6 +122,44 @@ export interface Tuning {
   effort?: string
 }
 
+/** An agent as the project declares it, or as a step will call it. */
+export interface Hand {
+  name: string
+  executor: string
+  model?: string
+  effort?: string
+}
+
+/** An agent the person picked. Without a model or an effort it keeps those of the project. */
+export type Choice = {
+  agent: string
+  model?: string
+  effort?: string
+}
+
+/** An operation that agents do, with the agent of its next call. */
+export interface Post {
+  operation: string
+  /** The steps that use it. Empty when no known run has them. */
+  steps: string[]
+  /** It resolves merge conflicts. */
+  merge?: boolean
+  /** More than one when tasks of the run differ. */
+  hands: Hand[]
+  choice?: Choice
+  /** The agent the project names for it. */
+  declared?: string
+  /** The next runs start with this same choice. */
+  kept: boolean
+}
+
+export interface Crew {
+  /** The changes go to the run on screen. Otherwise they are for the next runs. */
+  live: boolean
+  posts: Post[]
+  agents: Hand[]
+}
+
 export interface Question {
   id: string
   jobId: string
@@ -162,7 +206,11 @@ export interface Run {
   question?: Question
   moreQuestions: number
   /** `again` is how Autopilot lets the step run once more, if it does. */
-  failure?: { task: string; node: string; step: string; reason: string; again?: 'resume' | 'retry' }
+  failure?: {
+    task: string; node: string; step: string; reason: string; again?: 'resume' | 'retry'
+    /** Of an agent that can be replaced before the step runs again, with the agent of that next call. */
+    operation?: string; next?: Pick<Hand, 'name' | 'executor'>
+  }
   result?: Result
 }
 
@@ -190,7 +238,7 @@ export interface Target {
 export interface View {
   /** The workspace, unless it has no Autopilot project. */
   id?: string
-  kind: 'none' | 'empty' | 'reading' | 'run' | 'problem'
+  kind: 'none' | 'empty' | 'reading' | 'run' | 'problem' | 'board'
   project: string
   branch: string
   problem?: { code: string; message: string }
@@ -206,8 +254,17 @@ export interface View {
   /** The list of runs while it is open. */
   rows?: Row[]
   session?: Session
-  /** Other projects with an open question. */
-  others: { id: string; name: string }[]
+  /** A choice for the next runs that this run did not take. */
+  refused?: { agent: string; operation: string; message: string }
+  /** All projects at once, while they are on screen instead of one. */
+  board?: Board
+  /** How many projects there are, and how much waits for the person in the others. */
+  projects: number
+  elsewhere: number
+  /** The project was opened from the board. `at` counts from one and is there while it needs the person. */
+  tour?: { at?: number; of: number }
+  /** Orca itself stands in another project. */
+  away?: boolean
 }
 
 export interface Item {
@@ -215,6 +272,61 @@ export interface Item {
   title: string
   references: string[]
   problem?: string
+}
+
+interface Spot {
+  project: string
+  name: string
+  /** Only where a project is on the board twice. */
+  branch?: string
+}
+
+/** Something that waits for the person in one of the projects. */
+export interface Need extends Spot {
+  key: string
+  run: string
+  kind: 'question' | 'approval' | 'failure' | 'stopped'
+  task: string
+  step: string
+  /** The question or the reason. Empty for an approval of criteria. */
+  text: string
+  ready: number
+  total: number
+  since?: number
+}
+
+export interface Work extends Spot {
+  run: string
+  marks: Mark[]
+  now?: NonNullable<Task['now']> & { task: string }
+  since?: number
+}
+
+/** A checked result that is not merged yet. */
+export interface Take extends Spot {
+  run: string
+  tasks: number
+  files: number
+  added: number
+  removed: number
+}
+
+/** A project that neither works nor needs anybody, with its last run. */
+export interface Calm extends Spot {
+  problem?: boolean
+  phase?: Run['phase']
+  ready?: number
+  total?: number
+  merged?: boolean
+  at?: number
+}
+
+export interface Board {
+  /** The longest wait first. */
+  needs: Need[]
+  works: Work[]
+  takes: Take[]
+  calm: Calm[]
 }
 
 export type Failure = { ok: false; code: string; message: string }
@@ -240,6 +352,12 @@ declare module 'orca' {
     'run.discuss': { input: Target & { node?: string }; output: Reply }
     'session.open': { input: Target & { node: string; attempt?: number }; output: Reply }
     'session.close': { output: Reply }
+    /** Who does the steps of the run on screen, or of the next runs when it is over. */
+    'crew.get': { input: Target; output: Crew | Failure }
+    /** Changes the agent of an operation. With `keep` the next runs start with it too. */
+    'crew.choose': { input: Target & { operation: string; choice: Choice; keep: boolean }; output: Crew | Failure }
+    'crew.keep': { input: Target & { operation: string; keep: boolean }; output: Crew | Failure }
+    'crew.models': { input: { executor: string }; output: Tuning['models'] }
     'agents.get': { output: Agents }
     'agents.choose': { input: { id: string }; output: Agents }
     'agents.tuning': { input: { agent: string }; output: Tuning }
@@ -260,6 +378,12 @@ declare module 'orca' {
     'queue.items': { input: Target; output: { items: Item[] } | Failure }
     'queue.preview': { input: Target & { keys: string[] }; output: { added: string[] } | Failure }
     'queue.add': { input: Target & { keys: string[] }; output: Reply }
+    /** Shows all projects, or goes back to the one that is open in Orca. */
+    'board.open': { input: { open: boolean }; output: View }
+    /** Opens a project from the board without switching Orca to it. */
+    'board.visit': { input: { project: string; need?: string }; output: View | Failure }
+    /** Goes on to the next one that needs the person, or back to the board. */
+    'board.next': { output: View }
     'project.open': { input: { id: string }; output: Reply }
   }
   interface PluginPanelEvents {

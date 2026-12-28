@@ -10,6 +10,8 @@ export interface Attempt {
   kind: string
   uses: string
   who: string
+  /** The name of the agent in the project. Older versions of Autopilot had none. */
+  alias?: string
   argv?: string[]
   model?: string
   effort?: string
@@ -25,10 +27,12 @@ export interface Attempt {
 export interface Story {
   cursor: number
   definitions: Definitions
+  /** The agent operations of the run. Older versions of Autopilot do not name them. */
+  operations: Record<string, string>
   attempts: Map<string, Attempt>
 }
 
-export const newStory = (): Story => ({ cursor: 0, definitions: {}, attempts: new Map() })
+export const newStory = (): Story => ({ cursor: 0, definitions: {}, operations: {}, attempts: new Map() })
 
 const INTERPRETERS = /^(python[\d.]*|perl|ruby|node|deno|bun|sh|bash|zsh)$/
 
@@ -44,6 +48,7 @@ export function program(argv: string[] | undefined): string {
 export function tell(story: Story, { cursor, time, event, changes, actions }: any): void {
   story.cursor = cursor
   Object.assign(story.definitions, event.plan?.definitions)
+  Object.assign(story.operations, event.plan?.agentOperations)
 
   const open = [...story.attempts.values()].filter((one) => one.end === undefined)
   for (const one of open) {
@@ -64,6 +69,7 @@ export function tell(story: Story, { cursor, time, event, changes, actions }: an
       kind: operation.kind,
       uses,
       who: operation.executor ?? program(operation.argv),
+      alias: operation.agent,
       argv: operation.argv,
       model: operation.model,
       effort: operation.effort,

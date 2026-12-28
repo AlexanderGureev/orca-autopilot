@@ -1,5 +1,6 @@
 // Turns Autopilot's JSON into what the panel shows. No processes and no clock here.
 import { working } from './graph.ts'
+import { firstLine } from './markdown.ts'
 import type { Mark, Output, Question, Result, Row, Run, Task } from './protocol.ts'
 import { program, span, type Story } from './story.ts'
 
@@ -56,7 +57,7 @@ export function title(summary: any): string {
 }
 
 /** Tasks of a queue, or steps of a direct workflow. */
-function progress(summary: any): { direct: boolean; ready: number; total: number } {
+export function progress(summary: any): { direct: boolean; ready: number; total: number } {
   const direct = !summary.queueWorkspace
   const { steps } = summary.counts
   return direct
@@ -219,6 +220,9 @@ function approval(shown: any, summary: any, documents: Document[]): Omit<Questio
   }
 }
 
+/** A question in one line. The criteria of an approval say nothing without their spec. */
+export const gist = (shown: any): string => (shown.subject === ACCEPT ? '' : firstLine(shown.message))
+
 export function question(shown: any, summary: any, documents: Document[] = []): Question {
   const job = summary.jobs.find((one: any) => one.jobId === shown.jobId)
   return {
@@ -230,7 +234,7 @@ export function question(shown: any, summary: any, documents: Document[] = []): 
   }
 }
 
-function phase(summary: any): Run['phase'] {
+export function phase(summary: any): Run['phase'] {
   switch (summary.state) {
     case 'queued': return 'queued'
     case 'succeeded': return 'done'
@@ -272,7 +276,7 @@ export function row(line: any, summary: any, branch: string, merged: boolean | u
 
 export function run(
   summary: any,
-  extra: { story?: Story; open?: Run['open']; question?: Question; failure?: Pick<NonNullable<Run['failure']>, 'reason' | 'again'> }
+  extra: { story?: Story; open?: Run['open']; question?: Question; failure?: Pick<NonNullable<Run['failure']>, 'reason' | 'again' | 'operation' | 'next'> }
     & Partial<Pick<Result, 'merged' | 'folder' | 'obstacle'>>
 ): Run {
   const failed = summary.attention.find((one: any) => one.kind === 'failed')
@@ -298,7 +302,9 @@ export function run(
       node: String(failed.nodeId ?? ''),
       step: String(failed.nodeId ?? '').replace(`${failed.jobId}/`, ''),
       reason: extra.failure?.reason ?? '',
-      again: extra.failure?.again
+      again: extra.failure?.again,
+      operation: extra.failure?.operation,
+      next: extra.failure?.next
     },
     result: hasResult(summary) ? {
       files: git.filesChanged,

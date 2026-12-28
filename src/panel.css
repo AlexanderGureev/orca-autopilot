@@ -45,7 +45,13 @@ header:empty, footer:empty { display: none; }
 .title h1 { color: var(--strong); font-size: 14px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .title .branch { color: var(--quiet); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .title .logo { flex: none; width: 28px; height: 28px; margin-left: -2px; }
-.back { display: flex; justify-content: space-between; margin: 0 -6px 6px; }
+.all { flex: none; display: flex; margin: -2px -2px -2px -4px; padding: 2px; border: 0; border-radius: 8px; background: none; }
+.all .logo { margin: 0; }
+.all:hover { background: rgb(255 255 255 / .14); }
+.turn { flex: none; color: var(--quiet); font-size: 12px; font-variant-numeric: tabular-nums; }
+.back span { align-self: center; color: var(--quiet); font-size: 12px; }
+[data-scene] .back span { color: rgb(255 255 255 / .78); }
+.back { display: flex; justify-content: space-between; margin: 0 -6px 8px; }
 .back button { border: 0; background: none; padding: 3px 6px; border-radius: 5px; color: var(--quiet); font-size: 12px; }
 .back button:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-accent-foreground, #171717); }
 .back button:first-child::before { content: '‹ ' / ''; }
@@ -72,10 +78,13 @@ header:empty, footer:empty { display: none; }
 /* A long name reaches further, but only under the title: the line below it keeps its light. */
 .scene::before { content: '' / ''; position: absolute; z-index: 1; inset: 0 0 auto; height: 58px; mask-image: linear-gradient(#000 62%, transparent);
   background: linear-gradient(90deg, #0d0908 var(--title), transparent calc(var(--title) + 48px)); }
-body:has(.back) .scene::after { background: linear-gradient(90deg, #0d0908 230px, transparent 340px); }
+/* The way back takes a line of its own, and the picture grows by it. */
+body:has(.back) .scene { height: 150px; }
+body:has(.back) .scene canvas { height: 146px; }
+body:has(.back) .scene::before { height: 92px; }
 [data-scene] .scene { display: block; }
 .scene canvas { position: absolute; top: 0; right: 0; width: 304px; height: 112px; mix-blend-mode: screen; transition: filter .8s;
-  mask-image: linear-gradient(90deg, transparent, #000 90px); }
+  mask-image: linear-gradient(90deg, transparent 38px, #000 112px); }
 [data-phase='queued'] .scene canvas, [data-phase='paused'] .scene canvas, [data-phase='stopped'] .scene canvas, [data-phase='cancelled'] .scene canvas { filter: saturate(.55) brightness(.5); }
 [data-scene] header { position: relative; padding-top: 14px; }
 [data-scene] :is(.title, .title h1, .back) { color: #fff; }
@@ -85,11 +94,31 @@ body:has(.back) .scene::after { background: linear-gradient(90deg, #0d0908 230px
 /* The words fill the dark rock under the title, and the line of tasks closes the header. */
 [data-scene] header { border-bottom: 0; }
 [data-scene] .totals { flex-direction: column; gap: 0; margin: 1px 0 0 34px; line-height: 17px; color: rgb(255 255 255 / .8); }
+[data-scene] .totals .hot { color: #ff9a70; }
 [data-scene] .totals :last-child { color: rgb(255 255 255 / .6); }
 [data-scene] .segments { margin: 20px 0 0; }
-[data-scene] .back ~ .totals { flex-direction: row; justify-content: flex-start; gap: 10px; }
-[data-scene] .back ~ .segments { margin-top: 8px; }
 :root.light [data-scene] .scene { height: 92px; mask-image: none; }
+:root.light [data-scene]:has(.back) .scene { height: 126px; }
+
+/* Without tasks the whole factory is on screen. It stands in the dark, whatever the theme is. */
+.plant { display: none; }
+[data-start] {
+  --surface: #0d0908; --strong: #fff7ec; --quiet: rgb(247 236 224 / .68); --line: #46332a; --signal: #ff8a5c;
+  --orca-foreground: #f4ece2; --orca-accent: #2b1b14; --orca-accent-foreground: #fff;
+  --art: clamp(170px, 100vh - 232px, min(.75px, 100vw / 770) * 1106);
+  color-scheme: dark;
+}
+[data-start] .plant { display: block; position: absolute; inset: 0; overflow: hidden; pointer-events: none; isolation: isolate; background: radial-gradient(75% 45% at 52% 34%, #1c100b, #0d0908 85%); }
+.plant canvas { display: block; width: 100%; height: var(--art); mix-blend-mode: screen; }
+[data-start]:not([data-start='none']) .plant canvas { mask-image: linear-gradient(rgb(0 0 0 / .22) 40px, #000 78px); }
+[data-start$='back'] .plant canvas { mask-image: linear-gradient(rgb(0 0 0 / .22) 74px, #000 112px); }
+[data-start] header { position: absolute; z-index: 1; inset: 0 0 auto; padding-top: 14px; border: 0; }
+[data-start] main { position: relative; padding: var(--art) 8px 12px; }
+[data-start] .blank { max-width: 420px; padding: 14px 16px 8px; text-align: left; }
+[data-start] .blank h2 { font-size: 19px; line-height: 1.25; letter-spacing: -.01em; margin-bottom: 6px; }
+[data-start] .blank p { font-size: 13.5px; }
+[data-start] .blank .actions { justify-content: flex-start; margin-top: 16px; }
+[data-start] footer { position: relative; border: 0; }
 .title .end { margin-left: auto; display: flex; }
 .title .who { color: var(--quiet); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent, .glyph { width: 14px; height: 14px; flex: none; display: block; }
@@ -135,6 +164,37 @@ button.step:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-a
   background: var(--surface); text-overflow: ellipsis;
 }
 .agents small { margin-left: auto; color: var(--quiet); font-size: 12px; }
+
+/* All projects: what needs the person is in full words, the rest steps back. */
+.item { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; column-gap: 10px; align-items: start; width: 100%; padding: 9px 8px; border: 0; border-radius: 7px; background: none; text-align: left; }
+.item:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-accent-foreground, #171717); }
+.item .mark { margin-top: 3px; }
+.item .name { color: var(--strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .at { color: var(--quiet); font-size: 12px; line-height: 19px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.item .sub { grid-column: 2 / 4; color: var(--quiet); font-size: 12.5px; }
+.item.need .sub { color: inherit; margin-top: 1px; }
+.item .segments { grid-column: 2 / 4; margin: 6px 0 3px; }
+.item .now { display: flex; align-items: center; gap: 6px; }
+.item.fold .arrow { align-self: center; }
+.item.fold .name { color: var(--quiet); }
+.item.idle { grid-template-columns: minmax(0, 1fr) auto; padding: 7px 8px 7px 32px; }
+.item.idle .name { color: inherit; }
+[data-mode='board'] .group { margin-top: 18px; }
+[data-mode='board'] .group:first-child { margin-top: 2px; }
+
+.chooser { margin: 2px 8px 10px; }
+.steps .chooser { margin: 2px 8px 8px var(--rail, 40px); }
+.card .chooser { margin: 10px 0 0; }
+.chooser .agents small { display: flex; flex-direction: column; min-width: 0; text-align: right; overflow-wrap: anywhere; }
+.chooser .agents i { font-style: normal; opacity: .75; }
+.chooser > .quiet { margin: 8px; }
+.keep { display: flex; align-items: center; gap: 8px; padding: 7px 0 0 2px; font-size: 12.5px; }
+.keep input { accent-color: var(--fill); margin: 0; flex: none; }
+.link { padding: 6px 0 0 2px; border: 0; background: none; color: var(--quiet); font-size: 12.5px; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
+.link:hover { color: inherit; }
+.chooser .tune { margin: 8px 0 0 2px; }
+.post .hands { display: flex; align-items: center; gap: 6px; color: var(--quiet); }
+.post + .task.post { margin-top: 2px; }
 
 [data-mode='ask'] #list, [data-mode='session'] #list, [data-mode='file'] #list { padding: 4px 8px; }
 [data-mode='ask'] #list { font-size: 13.5px; }
@@ -245,6 +305,17 @@ section.outcome { margin: 4px 8px 8px; padding: 11px 12px; border: 1px solid var
 .step { display: flex; align-items: center; gap: 7px; min-height: 28px; padding: 0 8px 0 var(--rail, 40px); font-size: 12.5px; }
 .step .label, .step .who, .part .label, .now span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step .label { flex: 0 1 auto; }
+/* A step whose agent can be changed: the button that opens the step lies under its words. */
+.step.both { position: relative; }
+.step.both > :not(.cover, .chip) { position: relative; pointer-events: none; }
+.cover { position: absolute; inset: 0; border: 0; border-radius: 6px; background: none; }
+.cover:hover { background: var(--orca-accent, #f0f0f0); }
+.chip { position: relative; display: flex; align-items: center; gap: 5px; min-width: 0; height: 22px; margin: 0 -5px 0 -3px; padding: 0 5px; border: 0; border-radius: 5px; background: none; }
+.chip:hover, .chip[aria-expanded='true'] { background: color-mix(in srgb, var(--orca-foreground, #171717) 12%, var(--surface)); }
+.arrow { flex: none; color: var(--quiet); }
+[aria-expanded='true'] > .arrow { rotate: 180deg; }
+.main .arrow { color: inherit; }
+.then { color: var(--quiet); }
 .within { color: var(--quiet); }
 .step.wait, .step.skip, .step.cancel { color: var(--quiet); }
 .step.wait .agent, .step.skip .agent { opacity: .55; }

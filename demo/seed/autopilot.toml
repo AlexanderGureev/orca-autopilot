@@ -14,12 +14,18 @@ maxParallel = 3
 verify = ["demo-verify"]
 maxRepairs = 2
 
-[implementation]
+[agents.claude]
 executor = "claude"
+
+[agents.codex]
+executor = "codex"
+
+[implementation]
+agent = "claude"
 
 [operations."shop.architecture@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 description = "Check module boundaries"
 instruction = "Demo. Review the module boundaries without editing."
 inputs.subject = { type = "string" }
@@ -27,7 +33,7 @@ outputs.accepted = { type = "boolean" }
 
 [operations."shop.review@1"]
 kind = "agent"
-executor = "claude"
+agent = "claude"
 description = "Check the behaviour"
 instruction = "Demo. Review the behaviour without editing."
 inputs.subject = { type = "string" }
@@ -35,13 +41,13 @@ outputs.accepted = { type = "boolean" }
 
 [operations."shop.notes@1"]
 kind = "agent"
-executor = "claude"
+agent = "claude"
 description = "Draft the release notes"
 instruction = "Demo. Draft the release notes and ask the owner about their tone."
 
 [operations."shop.proofread@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 description = "Check the draft"
 instruction = "Demo. Check the draft."
 
@@ -50,7 +56,7 @@ resolve = "shop.resolve@1"
 
 [operations."shop.resolve@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 description = "Keep both changes of a merge conflict"
 instruction = "Demo. Keep the lines of both changes."
 

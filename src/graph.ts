@@ -154,12 +154,26 @@ export function graph(job: string, nodes: Record<string, any>, summary: any, sto
   }
   const speaks = (one: Attempt) => one.kind !== 'local'
 
-  const about = (id: string): Pick<StepRow, 'who' | 'kind'> => {
+  /** The agent at work or the one that did the step, and before a call the one it will go to. */
+  const agent = (id: string, latest: Attempt | undefined, mark: Mark): Pick<StepRow, 'who' | 'alias' | 'next' | 'operation'> => {
+    const { nextAgent: next, planned, operation, executor } = nodes[id]
+    const past = /^(done|run|ask|skip|cancel)$/.test(mark) ? latest : undefined
+    const who = past?.who ?? next?.executor ?? latest?.who ?? story.definitions[operation]?.executor ?? executor.executor ?? ''
+    const alias = past ? past.alias : next?.name
+    const open = !/^(succeeded|cancelled)$/.test(summary.state) && /^(wait|run|ask|fail)$/.test(mark)
+    return {
+      who,
+      alias: alias === who ? undefined : alias,
+      next: open && past && next && next.name !== (past.alias ?? who) ? { name: next.name, executor: next.executor } : undefined,
+      operation: open ? planned.agentCall?.operation : undefined
+    }
+  }
+  const about = (id: string, mark: Mark): Pick<StepRow, 'who' | 'kind' | 'alias' | 'next' | 'operation'> => {
     const known = story.definitions[nodes[id].operation]
     const what = kind(id)
     if (what === 'approval') return { kind: 'owner', who: '' }
     const latest = byNode.get(id)?.findLast(speaks)
-    if (what === 'agent') return { kind: 'agent', who: known?.executor ?? latest?.who ?? nodes[id].executor.executor ?? '' }
+    if (what === 'agent') return { kind: 'agent', ...agent(id, latest, mark) }
     return { kind: 'program', who: program(known?.argv) || latest?.who || program(nodes[id].executor.argv) }
   }
   const time = (attempts: Attempt[]): Pick<StepRow, 'since' | 'before' | 'ms'> => {
@@ -199,7 +213,7 @@ export function graph(job: string, nodes: Record<string, any>, summary: any, sto
       const { requestId, state } = nodes[now.node]
       const isLast = byNode.get(now.node)!.at(-1) === now
       const mark: Mark = active.has(now.id) ? 'run' : isLast && requestId ? 'ask' : isLast && state.status === 'failed' ? 'fail' : isLast && state.status === 'running' ? 'wait' : 'done'
-      return { ...row, name: '', kind: 'merge', who: now.who, mark, ...time(agents), said: said.get(now.node), log: log(row.id, one.ids, (each) => each.kind === 'agent') }
+      return { ...row, name: '', kind: 'merge', ...agent(now.node, now, mark), mark, ...time(agents), said: said.get(now.node), log: log(row.id, one.ids, (each) => each.kind === 'agent') }
     }
     if (one.type === 'commit') {
       const own = git.filter((each) => each.kind !== 'agent')
@@ -214,16 +228,18 @@ export function graph(job: string, nodes: Record<string, any>, summary: any, sto
     if (one.type === 'group') {
       const some = parts(one.id)
       const ready = some.filter((part) => part.mark === 'done' || part.mark === 'skip').length
+      const mark = some.length ? together(some.map((part) => part.mark)) : markOf(nodes[one.id], summary.live)
       return {
-        ...row, ...about(one.id), mark: some.length ? together(some.map((part) => part.mark)) : markOf(nodes[one.id], summary.live),
+        ...row, ...about(one.id, mark), mark,
         ...span(attemptsOf(one.ids), active), parts: some, ready
       }
     }
     const id = one.id
     const own = byNode.get(id) ?? []
+    const mark = markOf(nodes[id], summary.live)
     const repairs = own.filter((each) => each.turn === 'repair' && speaks(each)).length
     return {
-      ...row, ...about(id), mark: markOf(nodes[id], summary.live), ...time(own), said: said.get(id), log: log(id, [id], speaks),
+      ...row, ...about(id, mark), mark, ...time(own), said: said.get(id), log: log(id, [id], speaks),
       // The count of the run also has conflicts that were resolved for this author.
       returns: Math.min(repairs, summary.counts.repairs[id] ?? 0)
     }

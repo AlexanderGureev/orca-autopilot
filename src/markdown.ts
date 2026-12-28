@@ -111,6 +111,10 @@ export function markdown(text: string): Block[] {
  * The beginning of a long text and the rest behind a button. A list right after the first paragraph
  * stays in sight: that is where a question names its options.
  */
+/** What a text is about, for a line of a list. */
+export const firstLine = (text: string): string =>
+  text.replace(/[#*`>|]/g, '').split('\n').map((line) => line.trim()).find(Boolean) ?? ''
+
 export function folded(text: string, key: string, more: string, limit: number): string {
   const blocks = markdown(text)
   let shown = 0

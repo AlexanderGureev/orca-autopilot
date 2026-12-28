@@ -1,12 +1,12 @@
 // Draws the view the worker sends. Autopilot decides what is possible; the panel only offers it.
-import type { Act, Agents, Entry, Item, Kind, Mark, Output, Part, Question, Row, Run, Session, StepRow, Task, Tuning, View } from './protocol.ts'
-import { esc, folded } from './markdown.ts'
+import type { Act, Agents, Board, Calm, Choice, Crew, Entry, Hand, Item, Kind, Mark, Need, Output, Part, Post, Question, Row, Run, Session, StepRow, Take, Task, Tuning, View, Work } from './protocol.ts'
+import { esc, firstLine, folded } from './markdown.ts'
 import { logo } from './logo.ts'
 import { agentMark } from './marks.ts'
 import { scene } from './scene.ts'
 import { clock, language, speak } from './text.ts'
 
-type Mode = { name: 'run' | 'runs' | 'ask' | 'session' | 'settings' }
+type Mode = { name: 'run' | 'runs' | 'ask' | 'session' | 'settings' | 'crew' | 'board' }
   | { name: 'add'; items?: Item[]; picked: Set<string>; added?: string[] }
   | { name: 'file'; file: string; back: Mode; bytes?: Uint8Array<ArrayBuffer>; text?: string }
 
@@ -20,10 +20,17 @@ let mode: Mode = { name: 'run' }
 let agents: Agents = { list: [] }
 let tuning: Tuning | undefined
 let choosing = false
+let crew: Crew | undefined
+/** The operation whose agents are unfolded, and the place on screen they were asked for. */
+let picking: { operation: string; at: string } | undefined
+/** What each program of the crew can run on, once Orca has told. */
+const models = new Map<string, Tuning['models']>()
 let confirming: '' | 'merge' | 'again' = ''
 let copied = false
 /** The groups of a foreach the person has unfolded. */
 const wide = new Set<string>()
+/** The quiet projects of the board are unfolded. */
+let calm = false
 let pending = ''
 let note = ''
 const drafts = new Map<string, string>()
@@ -61,6 +68,16 @@ const shapes: Record<Mark, string> = {
 }
 const mark = (kind: Mark) =>
   `<svg class="mark" viewBox="0 0 14 14" fill="none" stroke-width="1.8" role="img" aria-label="${words.marks[kind]}">${shapes[kind]}</svg>`
+/** The logo leads to all projects. */
+const homeLogo = () => !view || view.projects < 2 ? logo
+  : `<button type="button" class="all" data-act="board" aria-label="${words.board}" title="${words.board}">${logo}</button>`
+/** The way back to the board from a project that was opened there. */
+function tourRow(): string {
+  if (!view?.tour) return ''
+  const { at, of } = view.tour
+  return `<div class="back"><button type="button" data-act="board">${words.board}</button>${at && of > 1 ? `<span>${words.partsOf(at, of)}</span>` : ''}${
+    view.away ? `<button type="button" data-act="visit">${words.openProject}</button>` : ''}</div>`
+}
 const button = (act: string, label: string, main = false, off = false) =>
   `<button type="button" class="button${main ? ' main' : ''}" data-act="${act}"${off || pending ? ' disabled' : ''}>${esc(label)}</button>`
 /** A page of the guide of Autopilot, in the browser. */
@@ -80,10 +97,10 @@ const changes = ({ files, added, removed }: { files: number; added: number; remo
   `${words.files(files)} <span class="plus">+${added}</span> −${removed}`
 
 /** Who works: an agent by its mark, a program, or the person. */
-function worker(kind: Kind, who: string): string {
+function worker(kind: Kind, who: string, alias = who): string {
   if (kind === 'commit') return ''
   if (kind === 'owner') return `${glyph('owner')}<span class="who">${words.owner}</span>`
-  return who && `${kind === 'program' ? glyph('program') : agentMark(who)}<span class="who">${esc(who)}</span>`
+  return who && `${kind === 'program' ? glyph('program') : agentMark(who)}<span class="who">${esc(alias)}</span>`
 }
 const stepName = (kind: Kind, name: string): string => {
   if (kind === 'merge' || kind === 'commit') return words[kind === 'merge' ? 'merging' : 'commit']
@@ -127,31 +144,89 @@ function agentButton(label: string, main = false): string {
     chosen ? `: ${agentMark(chosen.id)}${esc(chosen.name)}` : ''}</button>${arrow}</span>${list}`
 }
 
+// ---- who does the steps
+
+const arrow = '<svg class="arrow" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m2 3.5 3 3 3-3"/></svg>'
+const powers = ({ model, effort }: Pick<Hand, 'model' | 'effort'>) => [model, effort].filter(Boolean).join(' · ')
+const postName = ({ steps, merge, operation }: Post): string =>
+  [...steps, ...(merge ? [words.merging] : [])].join(', ') || operation.replace(/@\d+$/, '')
+const isPicking = (operation: string, at: string) => picking?.operation === operation && picking.at === at
+
+/** The agents for an operation. In a graph that is all, the model and the effort have their own screen. */
+function chooser(operation: string, whole = false): string {
+  const post = crew?.posts.find((one) => one.operation === operation)
+  if (!crew || !post) return `<div class="chooser"><p class="quiet">${crew ? words.noCrew[0] : words.loading}</p></div>`
+  const now = post.hands.length === 1 ? post.hands[0] : undefined
+  const rows = crew.agents.map((one) => {
+    const own = one.name === now?.name
+    return `<button type="button" data-hand="${esc(one.name)}" aria-pressed="${own}">${agentMark(one.executor)}<span>${esc(one.name)}</span><small>${
+      esc(powers(own ? now! : one))}${one.name === post.declared ? `<i>${words.asInProject}</i>` : ''}</small></button>`
+  }).join('')
+  const keep = crew.live
+    ? `<label class="keep"><input type="checkbox" data-keep="${esc(operation)}"${post.kept ? ' checked' : ''}${post.choice ? '' : ' disabled'}>${words.keepAgent}</label>` : ''
+  const more = whole ? (now ? powerRows(post, now) : '')
+    : `<button type="button" class="link" data-act="crew-more">${words.tuneAgent}</button>`
+  return `<div class="chooser" role="group" aria-label="${words.chooseAgent}"><div class="agents">${rows}</div>${whole ? more + keep : `<div class="under">${keep}${more}</div>`}</div>`
+}
+
+function powerRows(post: Post, now: Hand): string {
+  const list = models.get(now.executor)
+  if (!list) return `<p class="quiet">${words.readingModels}</p>`
+  const declared = crew!.agents.find((one) => one.name === now.name)
+  const model = list.find((one) => one.id === now.model) ?? (now.model ? undefined : list.find((one) => one.byDefault))
+  const select = (name: 'model' | 'effort', label: string, known: { id: string; name: string }[]) => {
+    const own = declared?.[name]
+    const picked = post.choice?.[name] ?? ''
+    // What the project names may be news to Orca, and the empty choice stands for it.
+    const options = [...known.filter((one) => one.id !== own), ...(picked && picked !== own && !known.some((one) => one.id === picked) ? [{ id: picked, name: picked }] : [])]
+    const plain = own ? known.find((one) => one.id === own)?.name ?? own : words.asInAgent
+    return options.length ? `<label class="tune"><span>${label}</span><select data-power="${name}"${pending ? ' disabled' : ''}><option value="">${esc(plain)}</option>${options.map((one) =>
+      `<option value="${esc(one.id)}"${one.id === picked ? ' selected' : ''}>${esc(one.name)}</option>`).join('')}</select></label>` : ''
+  }
+  return select('model', words.model, list) + select('effort', words.effort, model?.efforts ?? [])
+}
+
+function crewRows(): string {
+  if (!crew) return blank([words.loading, ''])
+  if (!crew.posts.length) return blank(words.noCrew)
+  return `${crew.posts.map((post) => {
+    const open = isPicking(post.operation, 'crew')
+    const hands = post.hands.map((one) => `${agentMark(one.executor)}<span class="who">${esc(one.name)}</span>`).join('')
+    return `<button type="button" class="task post" data-post="${esc(post.operation)}" data-at="crew" aria-expanded="${open}"><span class="name">${esc(postName(post))}</span><span class="hands">${hands}</span>${arrow}</button>${
+      open ? chooser(post.operation, true) : ''}`
+  }).join('')}<p class="group">${crew.live ? words.crewNow : words.crewNext}</p>`
+}
+
 const copyButton = () => icon('copy', copied ? 'tick' : 'copy', copied ? words.copied : mode.name === 'session' ? words.copyStep : words.copy)
 
 // ---- parts of the screen
 
 function head(): string {
   if (mode.name === 'file') return `<div class="title">${icon('leave', 'back', words.toQueue)}<h1>${esc(mode.file)}</h1></div>`
-  if (mode.name === 'settings') return `<div class="title">${icon('leave', 'back', words.toQueue)}<h1>${words.settings}</h1></div>`
-  if (!view || (view.kind === 'none' && !view.runs)) return ''
+  if (mode.name === 'settings' || mode.name === 'crew') return `<div class="title">${icon('leave', 'back', words.toQueue)}<h1>${words[mode.name]}</h1></div>`
+  if (mode.name === 'board' && view?.board) return boardHead(view.board)
+  if (!view) return ''
+  if (view.kind === 'none') return `<div class="title">${logo}<h1>Autopilot</h1><span class="branch"></span>${icon('settings', 'settings', words.settings)}</div>`
   if (mode.name === 'runs') {
     return `<div class="title">${icon('runs-close', 'back', words.back)}<h1>${words.runs}</h1><span class="branch">${esc(view.project)}</span></div>`
   }
 
   const run = view.run
   if (mode.name === 'ask' && run?.question) {
-    return `<div class="title">${icon('leave', 'back', words.toQueue)}<h1>${esc(short(run.question.task))}</h1></div>`
+    const { tour } = view
+    if (!tour) return `<div class="title">${icon('leave', 'back', words.toQueue)}<h1>${esc(short(run.question.task))}</h1></div>`
+    return `<div class="title">${icon('board', 'back', words.board)}<h1>${esc(view.project)}</h1><span class="branch">${esc(short(run.question.task))}</span>${
+      tour.at && tour.of > 1 ? `<span class="turn">${words.partsOf(tour.at, tour.of)}</span>` : ''}</div>`
   }
   if (mode.name === 'session') return view.session ? sessionHead(view.session) : `<div class="title">${icon('leave', 'back', words.toQueue)}</div>`
 
   const control = run?.phase === 'running' ? 'pause' : run?.phase === 'paused' ? 'resume' : undefined
   const at = run?.finishedAt ?? run?.since
   const label = view.picked && at ? words.runOf(words.when(at, locale)) : view.branch
-  const back = view.picked
+  const back = view.tour ? tourRow() : view.picked
     ? `<div class="back"><button type="button" data-act="runs">${words.toRuns}</button><button type="button" data-act="current">${words.toCurrent}</button></div>`
     : ''
-  const title = `${back}<div class="title">${logo}<h1>${esc(view.project)}</h1><span class="branch">${esc(label)}</span>${
+  const title = `${back}<div class="title">${homeLogo()}<h1>${esc(view.project)}</h1><span class="branch">${esc(label)}</span>${
     view.runs && mode.name === 'run' && !view.picked ? icon('runs', 'runs', words.runs) : ''}${mode.name === 'run' && !view.picked ? icon('settings', 'settings', words.settings) : ''}${control ? icon(control, control, words[control]) : ''}</div>`
   if (!run || mode.name === 'add') return title
 
@@ -183,7 +258,75 @@ const alerts = () => (view?.asks ?? []).map((one) =>
   `<button type="button" class="task alert" data-run="${esc(one.id)}">${mark('ask')}<span class="name">${esc(one.title || words.queue)}</span><span class="state hot">${words.asks}</span></button>`).join('')
 
 function card(): string {
-  return mode.name === 'run' ? alerts() + about(view?.run) : ''
+  if (mode.name !== 'run') return ''
+  const elsewhere = view?.elsewhere && !view.tour
+    ? `<button type="button" class="task alert" data-act="board">${mark('ask')}<span class="name">${words.elsewhere}</span><span class="state hot">${view.elsewhere}</span></button>` : ''
+  return elsewhere + alerts() + refusal() + about(view?.run)
+}
+
+// ---- all projects
+
+function boardHead({ needs, works, takes, calm }: Board): string {
+  const parts: Mark[] = [...needs.map((one): Mark => (one.kind === 'question' || one.kind === 'approval' ? 'ask' : 'fail')),
+    ...works.map((): Mark => 'run'), ...takes.map((): Mark => 'done'), ...calm.map((): Mark => 'wait')]
+  return `<div class="title">${logo}<h1>${words.board}</h1><span class="branch"></span>${icon('settings', 'settings', words.settings)}</div>
+    <div class="totals"><span${needs.length ? ' class="hot"' : ''}>${needs.length ? words.counted(words.needs, needs.length) : words.noNeeds}</span><span>${
+      works.length ? words.counted(words.works, works.length) : '&nbsp;'}</span></div>
+    <div class="segments${parts.length > 24 ? ' many' : ''}" aria-hidden="true">${parts.map((part) => `<i class="${part}"></i>`).join('')}</div>`
+}
+
+const spot = ({ name, branch }: { name: string; branch?: string }) => `<span class="name">${esc(name)}${branch ? ` <span class="quiet">${esc(branch)}</span>` : ''}</span>`
+/** How long something waits. After a day the date says more. */
+const waited = (since: number | undefined): string => since === undefined ? ''
+  : Date.now() - since > 86_400_000 ? words.when(since, locale) : `<span data-total="${since}">${words.span(Date.now() - since)}</span>`
+
+function boardRows({ needs, works, takes, calm: quiet }: Board): string {
+  const item = (project: string, kind: Mark, key: string | undefined, body: string) =>
+    `<button type="button" class="item${key ? ' need' : ''}" data-visit="${esc(project)}"${key ? ` data-need="${esc(key)}"` : ''}>${mark(kind)}${body}</button>`
+  const needRow = (one: Need) => {
+    const about = one.kind === 'approval' && !one.text ? words.accept : one.kind === 'stopped' ? words.haltedAt(one.ready, one.total)
+      : one.kind === 'failure' ? `${words.stepFailed(one.step)}. ${firstLine(one.text)}` : one.text || words.asks
+    return item(one.project, /^(failure|stopped)$/.test(one.kind) ? 'fail' : 'ask', one.key, `${spot(one)}<span class="at">${waited(one.since)}</span><span class="sub gist">${esc(about)}</span>`)
+  }
+  const workRow = (one: Work) => item(one.project, 'run', undefined,
+    `${spot(one)}<span class="at">${one.since === undefined ? '' : `<span data-since="${one.since}">${clock(Date.now() - one.since)}</span>`}</span><span class="segments${one.marks.length > 24 ? ' many' : ''}" aria-hidden="true">${
+      one.marks.map((part) => `<i class="${part}"></i>`).join('')}</span>${one.now ? `<span class="sub now"><span>${esc(one.now.task)} · ${stepName(one.now.kind, one.now.name)}</span>${
+      one.now.kind === 'agent' || one.now.kind === 'merge' ? `<span title="${esc(one.now.who)}">${agentMark(one.now.who)}</span>` : ''}${one.now.more ? `<span>${words.moreNow(one.now.more)}</span>` : ''}</span>` : ''}`)
+  const takeRow = (one: Take) => item(one.project, 'done', undefined, `${spot(one)}<span class="at">${changes(one)}</span>`)
+  const calmRow = (one: Calm) => `<button type="button" class="item idle" data-visit="${esc(one.project)}">${spot(one)}<span class="at">${esc(calmState(one))}</span></button>`
+  const group = <T>(label: string, some: T[], row: (one: T) => string) => (some.length ? `<p class="group">${label}</p>${some.map(row).join('')}` : '')
+
+  const shown = quiet.slice(0, 2).map((one) => one.name)
+  const fold = quiet.length > 2 ? `<button type="button" class="item fold" data-act="calm" aria-expanded="${calm}">${mark('wait')}<span class="name">${
+    esc(calm ? words.projects(quiet.length) : words.andMore(shown, quiet.length - shown.length))}</span>${arrow}</button>` : ''
+  return group(words.needs, needs, needRow) + group(words.works, works, workRow) + group(words.takes, takes, takeRow)
+    + (quiet.length ? `<p class="group">${words.calm}</p>${fold}${calm || !fold ? quiet.map(calmRow).join('') : ''}` : '')
+}
+
+function calmState({ problem, phase, ready, total, merged, at }: Calm): string {
+  if (problem) return words.broken
+  if (!phase || !total) return words.noTasks
+  if (phase === 'queued') return words.phase.queued
+  if (phase === 'paused') return `${words.phase.paused}, ${words.partsOf(ready!, total)}`
+  return [phase === 'cancelled' ? words.phase.cancelled : merged ? words.inMain : words.finished, at && words.when(at, locale)].filter(Boolean).join(' · ')
+}
+
+/** The choice for this run did not work out, and the run would go on with the agent of the project. */
+function refusal(): string {
+  if (!view?.refused) return ''
+  const { agent, operation, message } = view.refused
+  return `<section class="card"><h2>${esc(words.refusedAgent(agent, operation.replace(/@\d+$/, '')))}</h2><p class="quiet">${esc(message)}</p><div class="actions">${button('crew', words.crew)}</div></section>`
+}
+
+/** Runs a failed step again. Another agent can take it over: the choice is right beside. */
+function againButton({ again, step, operation, next }: NonNullable<Run['failure']>, act: 'again' | 'again-now', main = false): string {
+  if (!again) return ''
+  if (!next || view?.starting) return driver(act, words.again, main)
+  const kind = `button${main ? ' main' : ''}`
+  const start = `<button type="button" class="${kind}" data-act="${act}"${pending ? ' disabled' : ''}>${words.again}: ${agentMark(next.executor)}${esc(next.name)}</button>`
+  const other = words.changeAgent(step, next.name)
+  return `<span class="split">${start}${operation && act === 'again'
+    ? `<button type="button" class="${kind}" data-post="${esc(operation)}" data-at="card" aria-label="${esc(other)}" title="${esc(other)}" aria-expanded="${isPicking(operation, 'card')}">${arrow}</button>` : ''}</span>`
 }
 
 /** Starts a driver. It takes a moment to show itself, and until then there is nothing to press. */
@@ -194,14 +337,15 @@ function about(run: Run | undefined): string {
   if (!run) return ''
   if (run.question) {
     const { task, text, criteria } = run.question
-    const gist = criteria ? words.accept : text.replace(/[#*`>|]/g, '').split('\n').map((line) => line.trim()).find(Boolean) ?? ''
+    const gist = criteria ? words.accept : firstLine(text)
     return `<button type="button" class="task alert" data-act="ask">${mark('ask')}<span class="name">${esc(short(task))}<small class="gist">${esc(gist)}</small></span></button>`
   }
   if (run.failure && run.phase !== 'done' && run.phase !== 'cancelled') {
-    const { task, step, reason, again } = run.failure
+    const { task, step, reason, operation } = run.failure
     const actions = confirming === 'again'
-      ? `<p class="quiet">${esc(words.confirmAgain(step))}</p><div class="actions">${button('again-now', words.again, true)}${button('cancel', words.cancel)}</div>`
-      : `<div class="actions">${agentButton(words.explain, true)}${again ? driver('again', words.again) : ''}</div>`
+      ? `<p class="quiet">${esc(words.confirmAgain(step))}</p><div class="actions">${againButton(run.failure, 'again-now', true)}${button('cancel', words.cancel)}</div>`
+      : `<div class="actions">${agentButton(words.explain, true)}${againButton(run.failure, 'again')}</div>${
+        operation && isPicking(operation, 'card') ? chooser(operation) : ''}`
     return `<section class="card fail"><h2>${esc(words.stepFailed(step))}</h2><p class="quiet">${esc(short(task))}</p>${
       reason && folded(reason, 'reason', words.readMore, 240)}${actions}</section>`
   }
@@ -315,6 +459,13 @@ function stepState(row: StepRow): string {
   return [count, returns, time(row), whole].filter(Boolean).join('')
 }
 
+/** The agent of a step that has a call ahead. A press unfolds the others. */
+function agentChip({ id, name, operation, kind, who, alias = who, next }: StepRow): string {
+  const label = words.changeAgent(name || words.merging, next ? `${alias}, ${words.thenAgent(next.name)}` : alias)
+  return `<button type="button" class="chip" data-post="${esc(operation!)}" data-at="${esc(id)}" aria-expanded="${isPicking(operation!, id)}" aria-label="${esc(label)}" title="${esc(label)}">${worker(kind, who, alias)}${
+    next ? `<span class="then">→</span>${agentMark(next.executor)}` : ''}${arrow}</button>`
+}
+
 function stepRows(rows: StepRow[], asks: boolean): string {
   // One program behind every step is not news, and neither is a program named like its step.
   const programs = rows.filter((row) => row.kind === 'program')
@@ -323,8 +474,13 @@ function stepRows(rows: StepRow[], asks: boolean): string {
   return `<div class="steps" style="--rail:${lanes * 14 + 9}px"><svg width="${lanes * 14 + 10}" fill="none" stroke="var(--line)" stroke-width="1.5" aria-hidden="true"></svg>${rows.map((row) => {
     const press = row.log ? ` data-node="${esc(row.log)}"` : asks && row.mark === 'ask' ? ' data-act="ask"' : ''
     const tag = press ? 'button type="button"' : 'div'
-    return `<${tag}${press} class="step ${row.mark}" data-step><span class="label">${stepName(row.kind, row.name)}</span>${row.kind === 'program' && (same || row.who === row.name) ? glyph('program', row.who) : worker(row.kind, row.who)}<span class="time">${
-      stepState(row)}</span></${press ? 'button' : 'div'}>${row.parts?.length ? partRows(row) : ''}${
+    const name = `<span class="label">${stepName(row.kind, row.name)}</span>`
+    const state = `<span class="time">${stepState(row)}</span>`
+    // A button cannot hold another one, so the agent stands beside the button that opens the step.
+    const line = row.operation
+      ? `<div class="step both ${row.mark}" data-step>${press && `<button type="button" class="cover"${press} aria-label="${esc(row.name || words.merging)}"></button>`}${name}${agentChip(row)}${state}</div>`
+      : `<${tag}${press} class="step ${row.mark}" data-step>${name}${row.kind === 'program' && (same || row.who === row.name) ? glyph('program', row.who) : worker(row.kind, row.who, row.alias)}${state}</${press ? 'button' : 'div'}>`
+    return `${line}${row.operation && isPicking(row.operation, row.id) ? chooser(row.operation) : ''}${row.parts?.length ? partRows(row) : ''}${
       row.said && row.mark === 'run' ? `<p class="said">${esc(row.said)}</p>` : ''}`
   }).join('')}</div>`
 }
@@ -382,23 +538,22 @@ function picker(state: Extract<Mode, { name: 'add' }>): string {
 
 function list(): string {
   if (mode.name === 'settings') return settings()
+  if (mode.name === 'crew') return crewRows()
   if (mode.name === 'file') return fileText(mode)
   if (!view) return blank([words.loading, ''])
-  const others = view.others.length
-    ? `<p class="group">${words.waiting}</p>${view.others.map((one) => `<button type="button" class="task" data-project="${esc(one.id)}">${mark('ask')}<span class="name">${esc(one.name)}</span></button>`).join('')}`
-    : ''
+  if (mode.name === 'board') return view.board ? boardRows(view.board) : blank([words.loading, ''])
   if (mode.name === 'add') return picker(mode)
   if (mode.name === 'ask' && view.run?.question) return askText(view.run.question)
   if (mode.name === 'runs') return view.rows ? runRows(view.rows) : blank([words.loading, ''])
   if (view.kind === 'problem') {
     const { code, message } = view.problem!
     const known = { missing: words.missing, outdated: words.outdated, tooNew: words.tooNew }[code]
-    return blank(known ?? [words.broken, message], code === 'missing' ? guide(words.toInstall, true) : '') + others
+    return blank(known ?? [words.broken, message], code === 'missing' ? guide(words.toInstall, true) : '')
   }
-  if (view.kind === 'none') return blank(words.noProject, guide(words.toSetUp)) + others
-  if (view.kind === 'reading') return blank([words.loading, '']) + others
-  if (!view.run) return blank(words.empty, button('add', words.add, true)) + others
-  return taskRows(view.run) + others
+  if (view.kind === 'none') return blank(words.noProject, view.projects ? button('board', words.board, true) + guide(words.toSetUp) : guide(words.toSetUp, true))
+  if (view.kind === 'reading') return blank([words.loading, ''])
+  if (!view.run) return blank(words.empty, button('add', words.add, true))
+  return taskRows(view.run)
 }
 
 function foot(): string {
@@ -409,15 +564,16 @@ function foot(): string {
   }
   if (mode.name === 'ask' && view?.run?.question) return askFoot(view.run)
   if (mode.name === 'file') return mode.bytes && orca.files ? button('save', words.save) : ''
-  if (mode.name === 'settings') return ''
+  if (mode.name === 'settings' || mode.name === 'crew') return ''
   if (mode.name === 'session') return view?.session ? agentButton(words.askStep) + copyButton() : ''
-  if (!view?.run || mode.name === 'runs') return ''
+  if (mode.name === 'runs' || mode.name === 'board') return ''
+  if (!view?.run) return view?.kind === 'empty' ? button('crew', words.crew) : ''
   if (view.picked && /^(done|cancelled)$/.test(view.run.phase)) return button('screen', words.screen) + agentButton(words.discuss) + copyButton()
   const agent = agents.list.find((one) => one.id === agents.chosen)
   // A question and a failure bring this button with them.
   const discuss = agent && !view.run.question && !view.run.failure && view.run.phase !== 'queued'
     ? icon('discuss', 'chat', `${words.discuss}: ${agent.name}`) : ''
-  return `${button('screen', words.screen)}${view.picked ? '' : button('add', words.addShort)}<span class="end">${discuss}${copyButton()}</span>`
+  return `${button('screen', words.screen)}${view.picked ? '' : button('add', words.addShort)}${button('crew', words.crew)}<span class="end">${discuss}${copyButton()}</span>`
 }
 
 // ---- drawing
@@ -531,7 +687,15 @@ function shade(): void {
 
 // ---- motion
 
-const stage = scene($('scene') as HTMLCanvasElement)
+// Behind the title it is the last workshop. A higher header shows more of the shaft above it.
+const stage = scene($('scene') as HTMLCanvasElement, (width, height) => ({ x: 1097 - width / .39, y: 915 - height / .39, scale: .39 }))
+// A screen without tasks has room for the whole factory. A wide one shows more of its last conveyor.
+const plant = scene($('plant') as HTMLCanvasElement, (width, height) => {
+  // The name of a project may be long, so there the first workshop starts below it.
+  const title = view?.kind === 'none' ? 0 : $('head').offsetHeight
+  const scale = Math.min(.75, width / 770, title ? (height - title) / 790 : Infinity)
+  return { x: Math.min(56, 1200 - width / scale), y: 886 - height / scale, scale }
+})
 
 /** What has just finished. A part drawn again in the middle goes on from the same moment. */
 let moment: { at: number; tasks: Set<string>; all: boolean; merged: boolean } | undefined
@@ -563,7 +727,7 @@ function notice(next: View): void {
 
 /** The signal passes the logo and, at the end of a run, the whole line of tasks. */
 function celebrate(): void {
-  if (!moment || still.matches || performance.now() - moment.at > LAST) return
+  if (!moment || !view?.run || still.matches || performance.now() - moment.at > LAST) return
   const { at, tasks, all, merged } = moment
   const play = (one: Element | null | undefined, frames: Keyframe[], duration: number, delay = 0) => {
     const animation = one?.animate(frames, { duration, delay, easing: 'cubic-bezier(.3, 0, .2, 1)' })
@@ -585,17 +749,33 @@ function celebrate(): void {
   if (merged) play(document.querySelector('.merged .mark'), pop, 450)
 }
 
+let welcomed = false
 function draw(): void {
   document.body.dataset.mode = mode.name
-  document.body.dataset.phase = view?.run?.phase ?? ''
-  document.body.toggleAttribute('data-asks', !!view?.run?.question)
-  document.body.toggleAttribute('data-scene', mode.name === 'run' && !!view?.run)
-  stage.set({ works: view?.run?.phase === 'running', calls: !!view?.run?.question })
+  // Over all projects the workshop works while any of them does.
+  const works = view?.board ? view.board.works.length > 0 : view?.run?.phase === 'running'
+  const calls = view?.board ? view.board.needs.length > 0 : !!view?.run?.question
+  document.body.dataset.phase = view?.board ? (works ? 'running' : 'done') : view?.run?.phase ?? ''
+  document.body.toggleAttribute('data-asks', calls)
+  document.body.toggleAttribute('data-scene', (mode.name === 'run' && !!view?.run) || (mode.name === 'board' && !!view?.board))
+  stage.set({ works, calls })
+  const starts = mode.name === 'run' && /^(none|empty|problem)$/.test(view?.kind ?? '')
+  const start = starts ? `${view!.kind}${view!.tour ? ' back' : ''}` : ''
+  const other = start !== (document.body.dataset.start ?? '')
+  if (starts) document.body.dataset.start = start
+  else delete document.body.dataset.start
   patch('head', head())
   patch('card', card())
   if (mode.name === 'session') drawSession(view?.session)
   else patch('list', list())
   patch('foot', foot())
+  if (starts && other) {
+    // The light goes on once. Later the factory only shows that it is alive.
+    if (!welcomed) plant.light()
+    if (!welcomed) plant.cheer()
+    plant.play(welcomed ? 4 : 10)
+    welcomed = true
+  }
   $('note').textContent = note
   rail()
   shade()
@@ -613,13 +793,18 @@ function tick(): void {
 
 function show(next: View): void {
   if (next.run?.id !== view?.run?.id) confirming = ''
+  // The agents belong to a run, and once it is over to the next ones.
+  const other = eraOf(next) !== eraOf(view)
+  if (other) [crew, picking] = [undefined, undefined]
   // The list of tasks to add belongs to the project it was read from.
-  if (next.id !== view?.id) mode = { name: 'run' }
+  if (next.id !== view?.id || !!next.board !== !!view?.board) mode = { name: next.board ? 'board' : 'run' }
   if (mode.name === 'ask' && !next.run?.question) mode = { name: 'run' }
   notice(next)
   view = next
   draw()
+  if (other && mode.name === 'crew') void readCrew()
 }
+const eraOf = (one: View | undefined): string => [one?.id, one?.run?.id, /^(done|cancelled)$/.test(one?.run?.phase ?? '')].join()
 
 function explain(error: { code: string; message: string }): string {
   if (/fast-forward/.test(error.message)) return words.errors.diverged!
@@ -648,18 +833,29 @@ const shown = () => ({ project: view!.id!, ...(view!.run && { run: view!.run.id 
 
 async function press(name: string): Promise<void> {
   const question = view?.run?.question
+  // Once it is settled, it is on the way no more.
+  const tour = !!view?.tour?.at
   switch (name) {
     case 'answer': {
       const text = drafts.get(question!.id)?.trim()
       if (!text) return document.querySelector<HTMLElement>('[data-draft]')?.focus()
-      if (await ask(name, () => request('run.answer', { ...shown(), question: question!.id, text }))) drafts.delete(question!.id)
-      return
+      if (!(await ask(name, () => request('run.answer', { ...shown(), question: question!.id, text })))) return
+      drafts.delete(question!.id)
+      return onward(tour)
     }
     case 'approve':
     case 'reject':
-      return void (await ask(name, () => request('run.decide', { ...shown(), question: question!.id, approve: name === 'approve' })))
+      if (await ask(name, () => request('run.decide', { ...shown(), question: question!.id, approve: name === 'approve' }))) await onward(tour)
+      return
+    case 'board': return go(() => request('board.open', { open: true }, slow))
+    case 'visit': return void (await request('project.open', { id: view!.id! }))
+    case 'calm':
+      calm = !calm
+      return draw()
     case 'pause': return void (await ask(name, () => request('run.pause', shown())))
-    case 'resume': return void (await ask(name, () => request('run.continue', shown())))
+    case 'resume':
+      if (await ask(name, () => request('run.continue', shown()))) await onward(tour)
+      return
     case 'start': return void (await ask(name, () => request('run.start', shown())))
     case 'screen': return void (await ask(name, () => request('run.screen', shown())))
     case 'discuss': {
@@ -671,6 +867,15 @@ async function press(name: string): Promise<void> {
       choosing = !choosing
       if (choosing) agents = await request('agents.get').catch(() => agents)
       return draw()
+    case 'crew':
+      mode = { name: 'crew' }
+      picking = undefined
+      return void readCrew()
+    case 'crew-more':
+      mode = { name: 'crew' }
+      picking &&= { ...picking, at: 'crew' }
+      document.querySelector('main')!.scrollTo(0, 0)
+      return void readCrew()
     case 'settings':
       mode = { name: 'settings' }
       draw()
@@ -688,8 +893,9 @@ async function press(name: string): Promise<void> {
         return draw()
       }
       if (mode.name === 'session') void request('session.close')
-      mode = { name: 'run' }
+      mode = { name: view?.board ? 'board' : 'run' }
       choosing = false
+      picking = undefined
       return draw()
     case 'attempt-back':
     case 'attempt-next': {
@@ -704,9 +910,12 @@ async function press(name: string): Promise<void> {
       confirming = name === 'merge' ? 'merge' : ''
       return draw()
     case 'merge-now':
-      await ask(name, () => request('result.merge', shown()))
+      const merged = await ask(name, () => request('result.merge', shown()))
       confirming = ''
-      return draw()
+      draw()
+      // A folder opened for the review still has to go, and that is offered here.
+      if (merged && view?.tour && !view.run?.result?.folder) await go(() => request('board.open', { open: true }, slow))
+      return
     case 'again': {
       const offer = await ask(name, () => request('run.offer', { ...shown(), node: view!.run!.failure!.node }))
       if (!offer || 'ok' in offer) return
@@ -715,9 +924,10 @@ async function press(name: string): Promise<void> {
       return draw()
     }
     case 'again-now':
-      await ask(name, () => request('run.again', { ...shown(), node: view!.run!.failure!.node, ...(token && { token }) }))
+      const again = await ask(name, () => request('run.again', { ...shown(), node: view!.run!.failure!.node, ...(token && { token }) }))
       confirming = ''
-      return draw()
+      draw()
+      return again && onward(tour)
     case 'copy': return copy()
     case 'save': {
       if (mode.name !== 'file' || !mode.bytes) return
@@ -766,6 +976,19 @@ async function press(name: string): Promise<void> {
       return draw()
   }
 }
+
+/** Turns the panel to all projects or to one of them. */
+async function go(work: () => Promise<View | { ok: false; code: string; message: string }>): Promise<void> {
+  if (pending) return
+  const next = await ask('go', work)
+  if (!next || 'ok' in next) return
+  show(next)
+  if (next.tour?.at && next.run?.question) mode = { name: 'ask' }
+  draw()
+  document.querySelector('main')!.scrollTo(0, 0)
+}
+/** From the board one settles things in a row. */
+const onward = async (tour: boolean): Promise<void> => (tour ? go(() => request('board.next', undefined, slow)) : undefined)
 
 /** The terms of a retry the person is looking at. */
 let token: string | undefined
@@ -847,6 +1070,50 @@ async function readTuning(change?: { model?: string; effort?: string }): Promise
   draw()
 }
 
+async function readCrew(): Promise<void> {
+  draw()
+  const reply = await request('crew.get', shown(), slow).catch((error) => ({ ok: false as const, code: 'failed', message: error.message }))
+  if ('ok' in reply) {
+    note = explain(reply)
+    picking = undefined
+    if (mode.name === 'crew') mode = { name: 'run' }
+  } else crew = reply
+  draw()
+  if (mode.name === 'crew') void readModels()
+}
+
+/** The models of the agent that is unfolded on the screen of agents. */
+async function readModels(): Promise<void> {
+  const hand = crew?.posts.find((one) => one.operation === picking?.operation)?.hands[0]
+  if (!hand || models.has(hand.executor)) return
+  models.set(hand.executor, await request('crew.models', { executor: hand.executor }, slow).catch(() => []))
+  draw()
+}
+
+function openPost(operation: string, at: string): void {
+  picking = isPicking(operation, at) ? undefined : { operation, at }
+  if (at !== 'crew') return picking ? void readCrew() : draw()
+  draw()
+  void readModels()
+}
+
+async function assign(operation: string, choice: Choice): Promise<void> {
+  const post = crew?.posts.find((one) => one.operation === operation)
+  if (!post || pending) return
+  const reply = await ask('assign', () => request('crew.choose', { ...shown(), operation, choice, keep: post.kept }, slow))
+  if (reply && 'posts' in reply) crew = reply
+  draw()
+  if (mode.name === 'crew') void readModels()
+}
+
+async function keepAgent(operation: string, keep: boolean): Promise<void> {
+  const reply = await ask('keep', () => request('crew.keep', { ...shown(), operation, keep }, slow))
+  if (reply && 'posts' in reply) crew = reply
+  // A refusal gives the box its old state back.
+  drawn.clear()
+  draw()
+}
+
 async function openSession(node: string): Promise<void> {
   mode = { name: 'session' }
   if (view) view.session = undefined
@@ -868,7 +1135,10 @@ document.addEventListener('click', (event) => {
   }
   const target = (event.target as Element).closest<HTMLElement>('button')
   if (!target) return
-  const { act, task, project, run, node, agent, language: pick, file, wide: group } = target.dataset
+  const { act, task, run, node, agent, language: pick, file, wide: group, post, at, hand, visit, need } = target.dataset
+  if (visit) void go(() => request('board.visit', { project: visit, ...(need && { need }) }, slow))
+  if (post) openPost(post, at!)
+  if (hand && target.getAttribute('aria-pressed') !== 'true') void assign(picking!.operation, { agent: hand })
   if (file) void openFile(file, target.dataset.name!)
   if (group) {
     if (!wide.delete(group)) wide.add(group)
@@ -886,7 +1156,6 @@ document.addEventListener('click', (event) => {
       if (mode.name === 'settings') void readTuning()
     }).finally(draw)
   }
-  if (project) void request('project.open', { id: project })
 })
 document.addEventListener('input', (event) => {
   const target = event.target
@@ -899,6 +1168,23 @@ document.addEventListener('input', (event) => {
 })
 document.addEventListener('change', (event) => {
   const target = event.target
+  if (target instanceof HTMLInputElement && target.dataset.keep) return void keepAgent(target.dataset.keep, target.checked)
+  if (target instanceof HTMLSelectElement && target.dataset.power) {
+    const { agent, model, effort } = crew!.posts.find((one) => one.operation === picking!.operation)!.choice!
+    const next: Choice = { agent }
+    if (target.dataset.power === 'effort') Object.assign(next, model && { model }, target.value && { effort: target.value })
+    else if (target.value) {
+      next.model = target.value
+      // Another model may not know the effort the agent would start with.
+      const hand = crew!.agents.find((one) => one.name === agent)
+      const efforts = models.get(hand?.executor ?? '')?.find((one) => one.id === next.model)?.efforts ?? []
+      const wanted = effort ?? hand?.effort
+      const fits = !wanted || !efforts.length || efforts.some((one) => one.id === wanted)
+      if (!fits) next.effort = efforts.at(-1)!.id
+      else if (effort) next.effort = effort
+    }
+    return void assign(picking!.operation, next)
+  }
   if (!(target instanceof HTMLSelectElement) || !tuning) return
   const { model, effort } = tuning
   // Back to the model of the agent also drops the effort: Orca takes no effort without a model.
@@ -911,9 +1197,15 @@ document.addEventListener('keydown', (event) => {
   if (choosing) {
     choosing = false
     draw()
+  } else if (picking) {
+    picking = undefined
+    draw()
   } else if (confirming) void press('cancel')
   else if (mode.name === 'runs') void press('runs-close')
   else if (mode.name === 'add') void press('back')
+  // Back through the board to the project that is open in Orca, if it has Autopilot.
+  else if (mode.name === 'board') void go(() => request('board.open', { open: false }))
+  else if (view?.tour && /^(run|ask)$/.test(mode.name)) void press('board')
   else if (mode.name !== 'run') void press('leave')
 })
 

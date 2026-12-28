@@ -2,17 +2,19 @@
 
 [Autopilot](https://github.com/AlexanderGureev/autopilot) runs commands and AI agents through a workflow you define once, for example from a task to a checked Git commit. This plugin puts its runs in the Orca sidebar: you see how the work goes and step in only when you are needed.
 
-![The panel while the queue works, when an agent asks and when the result is ready](assets/cover.png)
+![All projects at once, a queue at work with a choice of agents, and a question from an agent](assets/cover.png)
 
 - **Follow the work.** See what runs, which agent does it and what the rest waits for. Press a step to read its log.
+- **See all projects at once.** Press the logo or the item in the status bar: what needs you comes first, then what works and what is ready to merge. Settle questions one after another without switching projects in Orca.
 - **Answer and approve.** Questions show up in the panel and the status bar. Discuss one with Claude, Codex or another agent before you decide.
 - **Take the result.** Look at the changes in a separate workspace, then merge them.
 - **Deal with failures.** Read the reason, ask an agent about it and, where Autopilot allows it, run the step again.
+- **Change agents.** Press the agent of a step to give the work to another one, for example when a limit runs out. Remember the choice, and the next runs of the project start with it. `autopilot.toml` stays as it is.
 - **Manage the queue.** Add tasks, start, pause and continue. Earlier runs stay at hand.
 
 ## Install
 
-1. Install [Autopilot](https://github.com/AlexanderGureev/autopilot#first-run) 1.6.1 or later. You also need Orca 1.4.300 or later.
+1. Install [Autopilot](https://github.com/AlexanderGureev/autopilot#first-run) 1.6.1 or later, or 1.6.2 to change agents. You also need Orca 1.4.300 or later.
 2. Install the plugin. Orca lists the access it asks for and tells you how to approve it.
 
        orca plugin install AlexanderGureev/orca-autopilot
@@ -23,6 +25,7 @@
 
 - The plugin runs `ap`, `git` and `orca` with your permissions. It has no telemetry and makes no network requests of its own.
 - It works with projects on this computer, in English and Russian.
+- The agents to choose from are those in `[agents]` of `autopilot.toml`. A remembered choice reaches a run started outside the panel within a few seconds, while Orca is open. A step that has already started keeps its agent.
 - If `ap` is not in `~/.local/bin`, set its path in the plugin's settings in Orca. Runs under a custom `XDG_STATE_HOME` are not visible.
 
 [Development](DEVELOPMENT.md) · [MIT](LICENSE)

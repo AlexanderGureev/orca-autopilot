@@ -1,5 +1,5 @@
 // Walks the demo queue through the panel the way a person does and saves a picture of each state.
-//   node dev/tour.mts queue|question|return|accept|approval|history|session|settings|failure|missing|flow|conflict|killed|readme
+//   node dev/tour.mts queue|question|return|accept|approval|history|session|settings|crew|board|start|failure|missing|flow|conflict|killed|readme
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -17,21 +17,42 @@ const shots = join(root, 'dev/shots')
 mkdirSync(shots, { recursive: true })
 Object.assign(process.env, {
   DEMO_ROOT: join('/tmp/orca-autopilot-tour', `${route}-${locale}`),
-  DEMO_PACE: /^(question|queue|session|flow|readme)$/.test(route) ? '0.4' : '0.12',
+  DEMO_PACE: /^(question|queue|session|flow|readme|crew)$/.test(route) ? '0.4' : '0.12',
   ...(route === 'failure' && { DEMO_FAIL: 'impl' }),
   ...(route === 'readme' && { DEMO_LANG: locale }),
-  ...(route === 'missing' && { AP: '/nowhere/ap' })
+  ...(route === 'missing' && { AP: '/nowhere/ap' }),
+  ...(route === 'start' && { DEMO_BARE: '1' })
 })
-const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], settings: ['013'], flow: ['013'], conflict: ['016', '017'], killed: ['013'], queue: ['010', '011', '012', '013', '014'], readme: ['010', '011', '012', '013', '014'] }[route]!
+const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], start: ['010', '013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], settings: ['013'], flow: ['013'], crew: ['010', '013'], board: ['013'], conflict: ['016', '017'], killed: ['013'], queue: ['010', '011', '012', '013', '014'], readme: ['010', '011', '012', '013', '014'] }[route]!
 rmSync(process.env.DEMO_ROOT!, { recursive: true, force: true })
 execFileSync(join(root, 'demo/reset'), ['--force', ...tasks])
+if (route === 'start') {
+  // A shop whose state is gone has never had a run.
+  const DEMO_ROOT = join(process.env.DEMO_ROOT!, 'llm-aggregator')
+  execFileSync(join(root, 'demo/reset'), ['--force', '010'], { env: { ...process.env, DEMO_ROOT } })
+  rmSync(join(DEMO_ROOT, 'home/.local'), { recursive: true })
+  process.env.DEMO_MORE = 'llm-aggregator'
+}
+if (route === 'board') {
+  const more = { clinic: ['012'], billing: ['013'], atlas: ['010', '013', '016'], docs: ['010'], wiki: ['010'] }
+  process.env.DEMO_MORE = Object.keys(more).join(' ')
+  await Promise.all(Object.entries(more).map(async ([name, tasks]) => {
+    const DEMO_ROOT = join(process.env.DEMO_ROOT!, name)
+    await run(join(root, 'demo/reset'), ['--force', ...tasks], { env: { ...process.env, DEMO_ROOT, DEMO_FAIL: name === 'billing' ? 'impl' : '', DEMO_PACE: name === 'atlas' ? '3' : '0.1' } })
+    const ap = (...args: string[]) => run(join(root, 'demo/ap'), [...args, '--json'], { cwd: join(DEMO_ROOT, 'shop') }).catch(() => {})
+    // A run lives on without this script, so nothing waits for the long one.
+    if (name === 'wiki') await ap('cancel')
+    else if (name === 'atlas') void ap('run')
+    else await ap('run')
+  }))
+}
 
 const { start } = await import('./harness.mts')
 const harness = await start()
 const browser = await chromium.launch({
   executablePath: process.env.CHROME ?? join(homedir(), 'Library/Caches/ms-playwright/chromium_headless_shell-1260/chrome-headless-shell-mac-arm64/chrome-headless-shell')
 })
-const page: Page = await browser.newPage({ viewport: { width: Number(process.env.WIDTH ?? 340), height: 600 }, deviceScaleFactor: 2 })
+const page: Page = await browser.newPage({ viewport: { width: Number(process.env.WIDTH ?? 340), height: Number(process.env.HEIGHT ?? 600) }, deviceScaleFactor: 2 })
 const errors: string[] = []
 page.on('pageerror', (error) => errors.push(error.message))
 page.on('console', (line) => line.type() === 'error' && errors.push(line.text()))
@@ -105,6 +126,131 @@ const routes: Record<string, () => Promise<void>> = {
     await page.getByText(words.phase.paused).waitFor({ state: 'detached' })
     await wait(words.checked, 40_000)
     await shot('done')
+  },
+
+  // Another agent for a step of the run, and a choice that the next run starts with.
+  async crew() {
+    const hands = async () => (await page.locator('[data-at=crew]').allTextContents()).map((text) => text.trim())
+    const settled = () => page.locator('.chooser').waitFor()
+    await wait(words.start)
+    await press(words.crew)
+    await page.locator('[data-post="spec.author@1"]').click()
+    await page.locator('[data-hand=codex]').click()
+    await page.locator('[data-hand=codex][aria-pressed=true]').waitFor()
+    await page.locator('[data-power=model]').selectOption('gpt-b')
+    await page.locator('[data-power=model] option[value=gpt-b][selected]').waitFor({ state: 'attached' })
+    await page.locator('[data-power=effort]').selectOption('medium')
+    await page.locator('[data-power=effort] option[value=medium][selected]').waitFor({ state: 'attached' })
+    await page.locator('[data-keep]').check()
+    await page.locator('[data-keep]:enabled:checked').waitFor()
+    await shot('screen')
+    expect('agents', await hands(), ['implcodex', 'architecturecodex', 'reviewclaude', `${words.merging}codex`])
+    await press(words.toQueue)
+
+    // The review changes its agent in the graph while the author works, and only for this run.
+    await press(words.start)
+    await page.locator('[data-task=J1]').click()
+    await page.locator('.said').first().waitFor()
+    await page.locator('[data-step]', { hasText: 'review' }).locator('.chip').click()
+    await settled()
+    await shot('graph')
+    await page.locator('[data-hand=codex]').click()
+    await page.locator('[data-step]', { hasText: 'review' }).locator('.chip', { hasText: 'codex' }).waitFor()
+    // The author has started, so another agent takes the next call.
+    await page.locator('[data-step]', { hasText: 'impl' }).locator('.chip').click()
+    await page.locator('.chooser [data-hand=claude]').click()
+    await page.locator('.then').waitFor()
+    await shot('next')
+    await page.keyboard.press('Escape')
+    await page.locator('.chooser').waitFor({ state: 'detached' })
+
+    await wait(words.checked, 40_000)
+    await press(words.crew)
+    await wait(words.crewNext)
+    // Both picks for the author were remembered, the one for the review was not.
+    expect('next runs', (await hands()).slice(0, 3), ['implclaude', 'architecturecodex', 'reviewclaude'])
+    await page.locator('[data-post="shop.architecture@1"]').click()
+    await page.locator('[data-hand=claude]').click()
+    await page.locator('[data-hand=claude][aria-pressed=true]').waitFor()
+    await shot('later')
+    await page.keyboard.press('Escape')
+    await press(words.toQueue)
+
+    // A queue added anywhere starts with the remembered agents.
+    await run(join(root, 'demo/ap'), ['add', '012', '--json'], { cwd: join(process.env.DEMO_ROOT!, 'shop') })
+    await wait(words.start)
+    await press(words.crew)
+    await page.locator('[data-post="shop.architecture@1"]', { hasText: 'claude' }).waitFor()
+    await page.locator('[data-post="shop.architecture@1"]').click()
+    await page.locator('[data-keep]:checked').waitFor()
+    await shot('fresh')
+  },
+
+  // Six projects at once: two need the person, one works, one has a result and the rest is quiet.
+  async board() {
+    const ap = (name: string, ...args: string[]) => run(join(root, 'demo/ap'), [...args, '--json'], { cwd: join(process.env.DEMO_ROOT!, name, 'shop') })
+    const group = async (label: string) => page.evaluate((text) => {
+      const found: string[] = []
+      const start = [...document.querySelectorAll('.group')].find((one) => one.textContent === text)
+      for (let one = start?.nextElementSibling; one?.matches('.item'); one = one.nextElementSibling) found.push(one.querySelector('.name')!.textContent!)
+      return found
+    }, label)
+    await wait(words.start)
+    await page.locator('.alert .hot', { hasText: '2' }).waitFor()
+    await wait(words.elsewhere)
+    await shot('home')
+
+    await page.locator('.all').click()
+    await page.locator('.item').first().waitFor()
+    await wait(words.takes, 40_000)
+    expect('needs', (await group(words.needs)).toSorted(), ['billing', 'clinic'])
+    expect('works', await group(words.works), ['atlas'])
+    expect('takes', await group(words.takes), ['docs'])
+    expect('quiet', await group(words.calm), ['wiki', 'shop'])
+    expect('status bar', harness.bar.text, words.bar.counts(2, 1))
+    await shot('all')
+
+    // One thing after another, and Orca stays where it is.
+    await page.locator('[data-need]', { hasText: 'clinic' }).click()
+    await wait('No new dependency')
+    await page.getByRole('heading', { name: 'clinic' }).waitFor()
+    await shot('question')
+    await page.getByLabel(words.yourAnswer).fill('CSV only.')
+    await page.locator('[data-act=answer]').click()
+    await wait(words.stepFailed('impl'))
+    await page.getByRole('heading', { name: 'billing' }).waitFor()
+    await shot('failure')
+    writeFileSync(join(process.env.DEMO_ROOT!, 'billing/home/fail'), '')
+    await page.locator('[data-act=again]').click()
+    await page.locator('[data-act=again-now]').click()
+    await wait(words.noNeeds)
+    await page.locator('.item .now').nth(1).waitFor()
+    await shot('settled')
+
+    await page.locator('.item', { hasText: 'docs' }).click()
+    await press(words.merge('main'))
+    await press(words.yesMerge)
+    await page.locator('[data-act=calm]').click()
+    await page.locator('.item', { hasText: words.inMain }).waitFor()
+    await shot('unfolded')
+    expect('nothing to take', (await group(words.takes)).includes('docs'), false)
+    expect('Orca has not moved', harness.calls.filter((one) => one.method === 'workspace.open').length, 0)
+
+    await page.locator('.item', { hasText: 'atlas' }).click()
+    await page.getByRole('heading', { name: 'atlas' }).waitFor()
+    await shot('away')
+    await page.keyboard.press('Escape')
+    await page.getByRole('heading', { name: words.board }).waitFor()
+    await page.keyboard.press('Escape')
+    await wait(words.start)
+
+    // Orca follows only when it is asked to.
+    await page.locator('.all').click()
+    await page.locator('.item', { hasText: 'atlas' }).click()
+    await press(words.openProject)
+    await page.locator('.back').waitFor({ state: 'detached' })
+    await page.getByRole('heading', { name: 'atlas' }).waitFor()
+    await ap('atlas', 'stop').catch(() => {})
   },
 
   async queue() {
@@ -311,14 +457,21 @@ const routes: Record<string, () => Promise<void>> = {
     await wait('Could not find the schema')
     await shot('stopped')
 
+    // Another agent takes the step over, for this run only.
+    await page.locator('#card').getByRole('button', { name: words.changeAgent('impl', 'claude'), exact: true }).click()
+    await page.locator('.chooser').waitFor()
+    await shot('other')
+    await page.locator('[data-hand=codex]').click()
+
     // A retry has terms, so it takes a second press. Autopilot checks the version the person saw.
-    await press(words.again)
+    await press(`${words.again}: codex`)
     await wait(words.confirmAgain('impl'))
     await shot('again')
     writeFileSync(join(process.env.DEMO_ROOT!, 'home/fail'), '')
-    await press(words.again)
+    await press(`${words.again}: codex`)
     await wait(words.checked)
     const { params } = harness.calls.filter((one) => one.method === 'terminal.create').at(-1)!
+    expect('agent', await page.locator('[data-step]', { hasText: 'impl' }).locator('.who').textContent(), 'codex')
     expect('retry', / retry --run \S+ --confirm [0-9a-f]{64} -- J1\/impl$/.test(params.command), true)
   },
 
@@ -434,7 +587,7 @@ const routes: Record<string, () => Promise<void>> = {
     await take()
     await press(words.answer)
     await draft.waitFor({ state: 'detached' })
-    await page.locator('[data-node="J2/impl"].run', { hasText: words.returns(1) }).waitFor({ timeout: 40_000 })
+    await page.locator('[data-step].run', { hasText: words.returns(1) }).waitFor({ timeout: 40_000 })
     await take()
     await wait(words.checked, 60_000)
     await take(2_200)
@@ -446,8 +599,26 @@ const routes: Record<string, () => Promise<void>> = {
     await sheet.screenshot({ path: join(shots, `readme-${locale}.png`), omitBackground: true })
   },
 
+  // A project without Autopilot, and one with an empty queue.
+  async start() {
+    await wait(words.noProject[0]!)
+    await page.waitForTimeout(700)
+    await shot('light')
+    await page.waitForTimeout(2_500)
+    await shot('none')
+    await press(words.board)
+    await page.locator('.item', { hasText: 'shop' }).click()
+    await page.locator('.back').waitFor()
+    await shot('back')
+    await page.locator('.back [data-act=board]').click()
+    await page.locator('.item', { hasText: 'llm-aggregator' }).click()
+    await wait(words.empty[0]!)
+    await shot('empty')
+  },
+
   async missing() {
     await wait(words.missing[0]!)
+    await page.waitForTimeout(2_000)
     await page.getByRole('button', { name: words.toInstall[0] }).waitFor()
     await shot('ap')
   }

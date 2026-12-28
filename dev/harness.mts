@@ -36,7 +36,14 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   const self: any = { calls, logs, bar: undefined }
 
   const workspace = { id: 'shop', kind: 'worktree', name: 'shop', project: 'shop', projectId: 'p1', path: shop, branch: 'main', hostId: 'local' }
-  const context = { workspaceId: 'shop', branch: 'main', displayName: 'shop', terminals: [] }
+  // Every other shop in DEMO_MORE is one more project, named after its folder.
+  const more = (process.env.DEMO_MORE ?? '').split(' ').filter(Boolean).map((name) => {
+    const path = realpathSync(join(process.env.DEMO_ROOT!, name, 'shop'))
+    return { ...workspace, id: name, name, project: name, projectId: `p-${name}`, path }
+  })
+  // With DEMO_BARE Orca stands in a project without Autopilot.
+  let context = { workspaceId: process.env.DEMO_BARE ? 'site' : 'shop', branch: 'main', displayName: process.env.DEMO_BARE ? 'site' : 'shop', terminals: [] }
+  const moved = new Set<(event: { context: typeof context }) => void>()
   // Orca lists the worktrees of a project. Its CLI deletes them.
   const inShop = (...args: string[]) => execFileSync('git', args, { cwd: shop, encoding: 'utf8' })
   // A local queue needs no repository.
@@ -63,20 +70,27 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   process.env.PATH = `${bin}:${process.env.PATH}`
 
   const answers: Record<string, (params: any) => any> = {
-    'workspace.list': () => ({ workspaces: [workspace, ...results()], truncated: false }),
+    'workspace.list': () => ({ workspaces: [workspace, ...more, ...results()], truncated: false }),
     'workspace.create': ({ name, baseBranch }) => {
       const path = join(shop, '..', name)
       inShop('worktree', 'add', '-q', '-b', name, path, baseBranch)
       return { workspaceId: path }
     },
-    'workspace.open': () => ({ opened: true }),
+    'workspace.open': ({ workspaceId }) => {
+      const one = [workspace, ...more].find((each) => each.id === workspaceId)
+      if (one) {
+        context = { ...context, workspaceId, displayName: one.name }
+        for (const listener of moved) listener({ context })
+      }
+      return { opened: true }
+    },
     'commands.run': () => ({ ran: true }),
     'workspace.readContext': () => context,
     'terminal.list': () => ({ terminals: [], truncated: false }),
     'terminal.focus': () => ({ focused: true }),
-    'terminal.create': ({ command }) => {
+    'terminal.create': ({ command, workspaceId }) => {
       if (!/ watch /.test(command)) {
-        const child = spawn('/bin/sh', ['-c', command.replace(/^\S+ \S+/, '$& --json')], { cwd: shop, stdio: 'ignore' })
+        const child = spawn('/bin/sh', ['-c', command.replace(/^\S+ \S+/, '$& --json')], { cwd: more.find((one) => one.id === workspaceId)?.path ?? shop, stdio: 'ignore' })
         children.add(child)
         child.on('close', () => children.delete(child))
       }
@@ -94,7 +108,7 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   const orca = {
     host: { call, has: () => true },
     commands: { register: () => ({ dispose() {} }) },
-    events: { on: () => ({ dispose() {} }) },
+    events: { on: (_name: string, listener: (event: { context: typeof context }) => void) => (moved.add(listener), { dispose() {} }) },
     settings: {
       get: async (key: string) => saved[key],
       set: async (key: string, value: unknown) => {

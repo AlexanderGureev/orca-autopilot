@@ -2,21 +2,25 @@
 // run state of its own: a restart reads everything again from ap.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ApError, call, follow, resolve, type Stream } from './ap.ts'
+import { board, need, type Place, places, take, type Want, wants, work } from './board.ts'
 import { brief } from './brief.ts'
+import { CrewChoice, isOpen } from './crew.ts'
 import { AgentChoice, orcaCli, toClipboard } from './cli.ts'
 import { graph, type Graph } from './graph.ts'
-import type { Failure, Item, Question, Reply, Row, Run as RunView, Session, Target, View } from './protocol.ts'
+import type { Board, Failure, Hand, Item, Question, Reply, Row, Run as RunView, Session, Target, View } from './protocol.ts'
 import { documents, folders, isMerged, merge, obstacle, openFolder, readFile, readObject, resultOf, spent, tidy, tips, type Version, versionOf } from './results.ts'
 import { asks, current, Follower, type Project, type Run, short, shown } from './runs.ts'
 import { SessionLog } from './sessions.ts'
 import { language, speak } from './text.ts'
-import { activeTask, documentNames, hasResult, outputs, question, row, run as viewOf, taskName, taskOutputs, taskTitle, title } from './view.ts'
+import { activeTask, documentNames, gist, hasResult, outputs, phase, question, row, run as viewOf, taskName, taskOutputs, taskTitle, title } from './view.ts'
 
 const HOLD_MS = 100_000
 const HOLD_GAP_MS = 2_000
 const LOOK_MS = 3_000
 // Orca takes 200 posts in 10 seconds. A busy log would ask for more.
 const POST_GAP_MS = 80
+// The panel needs a moment to open after it was called.
+const SUMMON_MS = 5_000
 
 const quoted = (text: string) => (/^[\w./:@-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`)
 // Orca passes plain JSON only and refuses a field that is present but undefined.
@@ -37,6 +41,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   let orcaLocale = Intl.DateTimeFormat().resolvedOptions().locale
   let words = speak(orcaLocale)
   let focused: string | undefined
+  /** A project opened from the board while Orca stands in another one. */
+  let away: string | undefined
+  let boarding = false
+  /** What needs the person, in the order of the board, and which of it is open. */
+  let tour: { key?: string; place: number; order: string[] } | undefined
+  let seen: string[] = []
+  /** When the person asked for the board from outside the panel. */
+  let summoned = 0
   let focusName = ''
   let focusBranch = ''
   let holds = 0
@@ -45,21 +57,28 @@ export default function activate(orca: OrcaWorkerApi): void {
   let chosen: { run: string; task: string | null } | undefined
   let asked: { id: string; question: Question; shown: any } | undefined
   // The summary may still name a question for a moment after its answer.
-  let answeredId: string | undefined
+  const answered = new Set<string>()
+  /** The words of a question or a failure by its key: they do not change. */
+  const said = new Map<string, { kind: string; text: string }>()
   let session: SessionLog | undefined
   let details: { job: string; cursor: number; data: any } | undefined
-  let failed: { step: string; reason: string; again?: 'resume' | 'retry' } | undefined
+  let failed: { step: string; reason: string; again?: 'resume' | 'retry'; operation?: string; next?: Pick<Hand, 'name' | 'executor'> } | undefined
   let shape: Graph = { rows: [], logs: new Map() }
   let posted = ''
-  let busy = false
-  let again = false
+  let latest: View | undefined
+  let forced = false
+  /** Grows when the panel turns to something else, so that a view of the old thing is not posted. */
+  let turn = 0
+  let passing: Promise<void> | undefined
+  let queued: Promise<void> | undefined
   let closed = false
   const stopping = new AbortController()
 
   const runs = new Follower(orca, () => void refresh(), (project) =>
-    project.id !== focused || !holds ? undefined : listing ? 'list' : 'run')
+    !holds ? undefined : boarding ? 'board' : project.id !== (away ?? focused) ? undefined : listing ? 'list' : 'run', settle)
+  const crew = new CrewChoice(orca.settings, () => ap)
   const agents = new AgentChoice(orca.settings)
-  const inFocus = () => (focused ? runs.projects.get(focused) : undefined)
+  const inFocus = () => runs.projects.get(away ?? focused ?? '')
   const log = (what: string, error: unknown) =>
     orca.log(`${what}: ${error instanceof Error ? error.message : String(error)}`)
 
@@ -71,14 +90,29 @@ export default function activate(orca: OrcaWorkerApi): void {
     focusBranch = short(context?.branch)
     if (previous === focused) return
 
-    // Every project opens on its current run.
-    const left = previous && runs.projects.get(previous)
-    if (left) left.picked = undefined
-    listing = false
-    closeSession()
+    leave()
     const project = inFocus()
     if (project) await runs.check(project)
     else await refresh()
+  }
+
+  /** Every project opens on its current run. */
+  function leave(): void {
+    for (const project of runs.projects.values()) project.picked = undefined
+    away = undefined
+    tour = undefined
+    listing = false
+    closeSession()
+  }
+
+  /** New runs start with the agents the person chose for them. */
+  async function settle(project: Project): Promise<{ changed: Run[]; soon: boolean }> {
+    try {
+      return { changed: await crew.settle(project, (run) => runs.story(project, run)), soon: await crew.waits(project) }
+    } catch (error) {
+      log('agents of a new run', error)
+      return { changed: [], soon: false }
+    }
   }
 
   function closeSession(): void {
@@ -125,21 +159,90 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  // ---- all projects
+
+  const wanted = (place: Place): Want[] => wants(place, answered, runs.starting(place.project, place.run))
+  const all = () => places(runs.projects.values())
+
+  /** What the person has to know before opening it. Each is asked for once. */
+  async function saidOf({ project, run }: Place, want: Want): Promise<{ kind: string; text: string }> {
+    const known = said.get(want.key)
+    if (known || want.stopped) return known ?? { kind: 'stopped', text: '' }
+    const found = want.request
+      ? await call(ap, project.path, ['show', want.request, '--run', run.id]).then((shown) => ({ kind: shown.kind, text: gist(shown) }))
+      : await call(ap, project.path, ['inspect', '--run', run.id, '--', want.node!]).then(({ result }) => ({ kind: 'failure', text: String(result?.reason ?? '') }))
+    said.set(want.key, found)
+    return found
+  }
+
+  async function boardOf(): Promise<Board> {
+    const open = all().map((place) => ({ place, list: wanted(place) }))
+    const stories = new Map(await Promise.all(open.map(async ({ place }) => [place.run, await runs.story(place.project, place.run)] as const)))
+    const needs = await Promise.all(open.flatMap(({ place, list }) => list.map(async (want) =>
+      need(place, want, await saidOf(place, want).catch((error) => (log('board', error), { kind: '', text: '' })), stories.get(place.run)!))))
+    const works = open.filter(({ place, list }) => !list.length && phase(place.run.summary) === 'running').map(({ place }) => work(place, stories.get(place.run)!))
+
+    const projects = [...runs.projects.values()]
+    const merged = new Map<string, boolean>()
+    await Promise.all(projects.map(async (project) => {
+      const run = current(project)
+      if (run?.summary && hasResult(run.summary)) merged.set(project.id, run.merged?.value || await isMerged(project, run, await tips(project)))
+    }))
+    const takes = projects.filter((one) => merged.get(one.id) === false).map((project) => take({ project, run: current(project)! }))
+    return board(projects, needs, works, takes, merged)
+  }
+
+  /** The way through all that needs the person. What has come since the board was left goes to its end. */
+  function onTour(): View['tour'] {
+    if (!tour) return undefined
+    const now = all().flatMap(wanted).map((one) => one.key)
+    tour.order = [...tour.order.filter((key) => now.includes(key)), ...now.filter((key) => !tour!.order.includes(key))]
+    const at = tour.key === undefined ? -1 : tour.order.indexOf(tour.key)
+    if (at >= 0) tour.place = at
+    return { at: at < 0 ? undefined : at + 1, of: tour.order.length }
+  }
+
+  function visit(project: Project, key?: string): void {
+    const place = key === undefined ? undefined : all().find((one) => wanted(one).some((want) => want.key === key))
+    const order = tour?.order ?? seen
+    leave()
+    boarding = false
+    if (project.id !== focused) away = project.id
+    if (place && place.run !== current(project)) project.picked = place.run.id
+    tour = { key, place: 0, order }
+  }
+
+  async function openBoard(open: boolean): Promise<View> {
+    leave()
+    boarding = open
+    if (open) {
+      for (const project of runs.projects.values()) void runs.check(project)
+      void runs.discover().catch((error) => log('projects', error))
+    }
+    return fresh()
+  }
+
   async function view(): Promise<View> {
-    const others = [...runs.projects.values()]
-      .filter((one) => one.id !== focused && [...one.runs.values()].some(asks))
-      .map(({ id, name }) => ({ id, name }))
     const project = inFocus()
     const run = project && shown(project)
     const base = {
       id: project?.id,
       project: project?.name ?? focusName,
       branch: project?.branch ?? focusBranch,
-      others,
+      projects: runs.projects.size,
+      elsewhere: all().filter((one) => one.project !== project).flatMap(wanted).length,
+      tour: boarding ? undefined : onTour(),
+      away: !!away || undefined,
       runs: project?.runs.size ?? 0,
       asks: [...(project?.runs.values() ?? [])]
-        .filter((one) => one !== run && asks(one) && one.summary.attention.some((a: any) => a.requestId !== answeredId))
+        .filter((one) => one !== run && asks(one) && one.summary.attention.some((a: any) => a.requestId && !answered.has(a.requestId)))
         .map((one) => ({ id: one.id, title: title(one.summary) }))
+    }
+    if (boarding) {
+      const now = await boardOf()
+      // The way through starts in the order the person has seen.
+      seen = now.needs.map((one) => one.key)
+      return { kind: 'board', ...base, board: now }
     }
     if (!project) return { kind: 'none', ...base }
     const problem = project.problem ?? run?.problem
@@ -156,7 +259,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const now = await shapeOf(project, run, at)
     return {
       kind: 'run', ...base, rows, picked: run !== current(project), starting: runs.starting(project, run) || undefined,
-      run: now, session: await sessionOf(project, run, now)
+      run: now, session: await sessionOf(project, run, now), refused: isOpen(run) ? crew.refused.get(run.id) : undefined
     }
   }
 
@@ -201,17 +304,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!node || run.row.closed) return undefined
     const step = `${run.id}/${node}/${run.summary.cursor}/${run.summary.live}`
     if (failed?.step === step) return failed
-    const { result, nextRead, nextStep } = await call(ap, project.path, ['inspect', '--run', run.id, '--', node])
-    return {
-      step,
-      reason: String(result?.reason ?? ''),
-      again: nextRead?.[0] === 'retry' ? 'retry' : nextStep?.[0] === 'resume' && !run.summary.live ? 'resume' : undefined
-    }
+    const { result, nextRead, nextStep, nodes } = await call(ap, project.path, ['inspect', '--run', run.id, '--', node])
+    const again = nextRead?.[0] === 'retry' ? 'retry' : nextStep?.[0] === 'resume' && !run.summary.live ? 'resume' : undefined
+    // Only a call of an agent is retried on terms, so only then another agent helps.
+    const { planned, nextAgent } = (again === 'retry' && nodes?.[node]) || {}
+    return { step, reason: String(result?.reason ?? ''), again, operation: planned?.agentCall?.operation, next: nextAgent && { name: nextAgent.name, executor: nextAgent.executor } }
   }
 
   async function shapeOf(project: Project, run: Run, at: Map<string, string>): Promise<RunView> {
     const { summary } = run
-    const open = summary.attention.find((one: any) => one.requestId && one.requestId !== answeredId)?.requestId
+    const requests: string[] = summary.attention.map((one: any) => one.requestId).filter((id: any) => id && !answered.has(id))
+    const open = requests.find((id) => id === tour?.key) ?? requests[0]
     if (!open || run.row.closed) asked = undefined
     else if (asked?.id !== open) {
       const shown = await call(ap, project.path, ['show', open, '--run', run.id])
@@ -252,55 +355,68 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   }
 
-  // One refresh at a time. A change that arrives meanwhile asks for one more.
-  async function refresh(): Promise<void> {
+  // One pass at a time. Whoever asks during one gets the next: it has seen the change.
+  function refresh(): Promise<void> {
     // A read that was under way when the worker stopped ends here.
-    if (closed) return
-    if (busy) {
-      again = true
-      return
+    if (closed) return Promise.resolve()
+    if (!passing) return (passing = pass().finally(() => (passing = undefined)))
+    return (queued ??= passing.then(() => new Promise<void>((next) => setTimeout(next, POST_GAP_MS))).then(() => {
+      queued = undefined
+      return refresh()
+    }))
+  }
+
+  async function pass(): Promise<void> {
+    const at = turn
+    try {
+      bar()
+      if (!holds && !forced) return
+      forced = false
+      const next = await view()
+      if (at !== turn) return
+      latest = next
+      const text = JSON.stringify(next)
+      if (text === posted) return
+      posted = text
+      orca.panels.post('view', plain(next))
+    } catch (error) {
+      log('refresh', error)
     }
-    busy = true
-    do {
-      again = false
-      try {
-        bar()
-        if (holds) {
-          const next = await view()
-          const text = JSON.stringify(next)
-          if (text !== posted) {
-            posted = text
-            orca.panels.post('view', plain(next))
-          }
-        }
-      } catch (error) {
-        log('refresh', error)
-      }
-      if (again) await new Promise((next) => setTimeout(next, POST_GAP_MS))
-    } while (again && !closed)
-    busy = false
+  }
+
+  /** The panel has turned to something else and waits for it. */
+  async function fresh(): Promise<View> {
+    let mine = ++turn
+    forced = true
+    latest = undefined
+    await refresh()
+    // It has turned once more meanwhile, and the last turn counts for everybody.
+    while (!latest && mine !== turn && !closed) {
+      mine = turn
+      await refresh()
+    }
+    if (!latest) throw new Error('Autopilot could not be read')
+    return plain(latest)
   }
 
   function bar(): void {
-    const all = [...runs.projects.values()].flatMap((project) =>
-      [...project.runs.values()].filter((run) => run.summary && !run.row.closed).map((run) => ({ project, run })))
-    const waiting = all.find((one) => asks(one.run))
-    const failed = all.find((one) => one.run.summary.state === 'attention')
+    const open = all().map((place) => ({ place, list: wanted(place) }))
+    const waiting = open.filter((one) => one.list.length)
+    const working = open.filter((one) => !one.list.length && one.place.run.summary.live)
+    const count = waiting.flatMap((one) => one.list).length
     const project = inFocus()
     const own = project && current(project)
-    const working = own?.summary && own.summary.state !== 'cancelled'
-      ? { project: project!, run: own }
-      : all.find((one) => one.run.summary.live)
-    const one = waiting ?? failed ?? working
+    // A lone run is worth its name. More of them are only counted.
+    const one = [...waiting, ...working][0]?.place ?? (own?.summary && own.summary.state !== 'cancelled' ? { project: project!, run: own } : undefined)
+    const asked = waiting.some((one) => one.list.some((want) => want.request))
     const now = one && viewOf(one.run.summary, {})
 
     void orca.host.call('statusBar.update', !now ? { id: 'run', visible: false } : {
       id: 'run',
       visible: true,
-      tone: waiting ? 'warning' : failed ? 'danger' : 'neutral',
-      text: `${one.project.name} · ${
-        waiting ? words.bar.asks : failed ? words.bar.stopped : words.bar.of(now.ready, now.total)
-      }`.slice(0, 64)
+      tone: asked ? 'warning' : count ? 'danger' : 'neutral',
+      text: (count + working.length > 1 ? words.bar.counts(count, working.length)
+        : `${one.project.name} · ${asked ? words.bar.asks : count ? words.bar.stopped : words.bar.of(now.ready, now.total)}`).slice(0, 64)
     }).catch((error) => log('status bar', error))
   }
 
@@ -347,6 +463,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // The driver needs a moment, and a second press must not open a second terminal.
   async function launch(project: Project, run: Run, args: string[]): Promise<void> {
+    if (runs.starting(project, run)) return
+    // A run that was added a moment ago may still wait for its agents.
+    await settle(project)
     if (!runs.starting(project, run)) await drive(project, run, args, run.summary.cursor)
   }
 
@@ -375,7 +494,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function answer(project: Project, run: Run, args: string[], input?: string): Promise<void> {
     const reply = await call(ap, project.path, ['answer', ...args], input)
-    answeredId = reply.requestId
+    answered.add(reply.requestId)
     asked = undefined
     if (reply.needsResume && !reply.remainingRequests) await drive(project, run, ['resume', '--run', run.id])
   }
@@ -383,9 +502,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('view.get', async ({ locale }) => {
     orcaLocale = locale
     await readLanguage()
-    listing = false
-    closeSession()
-    return plain(await view())
+    leave()
+    boarding = Date.now() - summoned < SUMMON_MS
+    return fresh()
   })
   orca.panels.handle('panel.hold', async (_input, { signal }) => {
     if (++holds === 1) {
@@ -493,7 +612,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     act(target, async (project, run) => {
       if (!token) return launch(project, run, ['resume', '--run', run.id])
       const args = ['retry', '--run', run.id, '--confirm', token]
-      if (run.summary.live) await call(ap, project.path, [...args, '--', node])
+      const [want] = wanted({ project, run })
+      if (run.summary.live) {
+        await call(ap, project.path, [...args, '--', node])
+        if (want) answered.add(want.key)
+      }
       else await launch(project, run, [...args, '--', node])
     }))
 
@@ -537,6 +660,28 @@ export default function activate(orca: OrcaWorkerApi): void {
       await orcaCli('agent', 'launch', '--agent', agent, ...(await agents.flags(agent)), '--worktree', project.id,
         '--prompt', `${task}\n\n${facts}`, '--focus')
     }))
+
+  /** A change of the agents, then the agents as they are after it. */
+  async function crewOf(target: Target, change?: (project: Project, run: Run | undefined) => Promise<void>) {
+    const project = aimed(target)
+    if (!project) return moved()
+    const run = shown(project)
+    try {
+      await change?.(project, run)
+      const now = plain(await crew.read(project, run))
+      if (change) void runs.check(project)
+      return now
+    } catch (error) {
+      if (!(error instanceof ApError)) log('agents', error)
+      return failure(error)
+    }
+  }
+  orca.panels.handle('crew.get', (target) => crewOf(target))
+  orca.panels.handle('crew.choose', ({ operation, choice, keep, ...target }) =>
+    crewOf(target, (project, run) => crew.choose(project, run, operation, choice, keep)))
+  orca.panels.handle('crew.keep', ({ operation, keep, ...target }) =>
+    crewOf(target, (project, run) => crew.keep(project, run, operation, keep)))
+  orca.panels.handle('crew.models', async ({ executor }) => plain(await agents.models(executor)))
 
   orca.panels.handle('agents.get', async () => plain(await agents.list()))
   orca.panels.handle('agents.choose', async ({ id }) => plain(await agents.choose(id)))
@@ -612,7 +757,26 @@ export default function activate(orca: OrcaWorkerApi): void {
       return failure(error)
     }
   })
+  orca.panels.handle('board.open', ({ open }) => openBoard(open))
+  orca.panels.handle('board.visit', async ({ project: id, need: key }) => {
+    const project = runs.projects.get(id)
+    if (!project) return moved()
+    visit(project, key)
+    await runs.read(project)
+    return fresh()
+  })
+  orca.panels.handle('board.next', () => {
+    const place = tour?.place ?? 0
+    const now = onTour()
+    const others = (tour?.order ?? []).filter((key) => key !== tour!.key)
+    const key = now && (others[place] ?? others[0])
+    const next = all().find((one) => wanted(one).some((want) => want.key === key))
+    if (!key || !next) return openBoard(true)
+    visit(next.project, key)
+    return fresh()
+  })
   orca.panels.handle('project.open', async ({ id }) => {
+    boarding = false
     await orca.host.call('workspace.open', { workspaceId: id })
     return done
   })
@@ -621,7 +785,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     // The key starts with the publisher, which depends on where the plugin was installed from.
     const { plugins } = await orcaCli('plugin', 'list')
     const own = plugins.find((one: any) => one.pluginKey.endsWith('.autopilot') && one.status !== 'disabled')
-    if (own) await orcaCli('plugin', 'open', own.pluginKey, '--panel', 'autopilot')
+    if (!own) return
+    // One project has nothing to choose from.
+    if (runs.projects.size > 1) {
+      summoned = Date.now()
+      if (holds) await openBoard(true)
+    }
+    await orcaCli('plugin', 'open', own.pluginKey, '--panel', 'autopilot')
   })
 
   // ---- start and stop
