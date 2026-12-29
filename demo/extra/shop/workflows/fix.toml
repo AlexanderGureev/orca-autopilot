@@ -1,0 +1,38 @@
+version = 1
+description = "A fix for a customer ticket, a review and a commit"
+inputs = ["ticket"]
+
+[[nodes]]
+id = "fix"
+uses = "shop.fix@1"
+inputs.ticket = { from = "input.ticket" }
+
+[[nodes]]
+id = "snapshot"
+uses = "git.snapshot@1"
+after = ["fix"]
+
+[[nodes]]
+id = "review"
+uses = "shop.review@1"
+inputs.subject = { from = "snapshot.tree" }
+check = true
+
+[[nodes]]
+id = "verify"
+uses = "git.verify@1"
+inputs.subject = { from = "snapshot.tree" }
+after = ["review"]
+
+[[nodes]]
+id = "candidate"
+uses = "git.candidate@1"
+inputs.source = { from = "verify.commit" }
+
+[[nodes]]
+id = "deliver"
+uses = "git.deliver@1"
+inputs.candidate = { from = "candidate.commit" }
+
+[outputs]
+commit = { from = "deliver.commit" }

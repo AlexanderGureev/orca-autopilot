@@ -1,0 +1,13 @@
+
+[sources.tickets]
+adapter = "files"
+directory = "tickets"
+workflow = "fix"
+inputs.ticket = { from = "text" }
+
+[operations."shop.fix@1"]
+kind = "agent"
+agent = "claude"
+description = "Fix what a customer has reported"
+instruction = "Demo. Fix the problem from the ticket."
+inputs.ticket = { type = "string", minLength = 1 }

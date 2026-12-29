@@ -2,7 +2,9 @@
 # Creates the demo shop anew and fills its queue. Nothing runs yet.
 #   demo/reset [--force] [TASK...]
 # DEMO_PACE scales the pauses of the stand-in agents, DEMO_FAIL names a step that fails and
-# DEMO_LANG=ru lets them speak Russian in the pictures for the README of Autopilot.
+# DEMO_LANG=ru lets them speak Russian in the pictures for the README of Autopilot. DEMO_EXTRA=1 adds
+# a second source of tasks and four packages: two have a new version, one has none and one is pinned. AUTOPILOT_BIN is the build
+# of Autopilot for this shop, the installed one by default.
 set -eu
 here=$(cd -P "$(dirname "$0")" && pwd)
 root=${DEMO_ROOT:-$HOME/.local/share/orca-autopilot-demo}
@@ -19,7 +21,8 @@ if [ -d "$root/shop" ] && [ -z "$force" ]; then
     fi
 fi
 
-rm -rf "$root/shop" "$root/home" "$root/tmp"
+rm -rf "$root/shop" "$root/home" "$root/tmp" "$root/packages" "$root/autopilot"
+[ -z "${AUTOPILOT_BIN:-}" ] || cp "$AUTOPILOT_BIN" "$root/autopilot"
 cp -R "$here/seed" "$root/shop"
 mkdir -p "$root/home"
 printf '%s' "${DEMO_PACE:-1}" > "$root/home/pace"
@@ -30,7 +33,39 @@ git init -q -b main
 git config autopilot.demo "$root"
 git config user.name 'Autopilot Demo'
 git config user.email 'demo@example.invalid'
+
+source=
+if [ -n "${DEMO_EXTRA:-}" ]; then
+    source='--source specs'
+    cp -R "$here/extra/shop/." .
+    cat "$here/extra/sources.toml" >> autopilot.toml
+    printf '\n[packages]\n' >> autopilot.toml
+    for name in analytics delivery invoices mailing; do
+        mkdir -p "$root/packages"
+        cp -R "$here/extra/packages/$name" "$root/packages/$name"
+        (
+            cd "$root/packages/$name"
+            git init -q -b main
+            git config user.name 'Autopilot Demo'
+            git config user.email 'demo@example.invalid'
+            git add .
+            git commit -qm 'First version'
+            git tag v1.0.0
+            git branch stable
+        )
+    done
+    printf 'analytics = { git = "file://%s/packages/analytics" }\n' "$root" >> autopilot.toml
+    printf 'invoices = { git = "file://%s/packages/invoices", rev = "refs/heads/stable" }\n' "$root" >> autopilot.toml
+    printf 'delivery = { git = "file://%s/packages/delivery" }\n' "$root" >> autopilot.toml
+    printf 'mailing = { git = "file://%s/packages/mailing", rev = "v1.0.0" }\n' "$root" >> autopilot.toml
+    "$here/ap" sync > /dev/null
+    for name in analytics delivery mailing; do
+        (cd "$root/packages/$name" && echo 'Faster on weekends' >> README.md && git add . && git commit -qm 'Second version')
+    done
+fi
+
 git add .
 git commit -qm 'Demo shop'
-"$here/ap" add "$@" > /dev/null
+# shellcheck disable=SC2086
+"$here/ap" add $source "$@" > /dev/null
 echo "Ready: $PWD"

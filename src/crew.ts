@@ -2,7 +2,7 @@
 // The choice for the next runs lives in the settings of the plugin, by project. A new run gets it with
 // the same command, so autopilot.toml stays as it is and the journal of the run tells the whole story.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { ApError, call } from './ap.ts'
+import { ApError, call, each } from './ap.ts'
 import { graph } from './graph.ts'
 import type { Choice, Crew, Hand, Post } from './protocol.ts'
 import { own, type Project, type Run } from './runs.ts'
@@ -14,10 +14,11 @@ type Kept = {
   runs: string[]
 }
 
-const READERS = 4
-
 export const isOpen = (run: Run | undefined): run is Run =>
   !!run?.summary && !run.row.closed && !/^(succeeded|cancelled)$/.test(run.summary.state)
+
+/** A queue whose tasks were all removed. Whoever comes next is as new to it as to a new run. */
+export const isEmpty = (run: Run): boolean => run.summary?.jobs.length === 0
 
 const handOf = ({ name, executor, model, effort }: any): Hand => ({ name, executor, model, effort })
 const same = (a: Choice | undefined, b: Choice | undefined) =>
@@ -123,16 +124,11 @@ export class CrewChoice {
     const jobs: any[] = run.summary.jobs
     const waiting = jobs.filter((job) => !/^(completed|cancelled)$/.test(job.progress.kind))
     const all: string[] = (waiting.length ? waiting : jobs).map((job) => job.jobId)
-    const found = new Map<string, Step[]>()
-    const queue = [...all]
-    const reader = async () => {
-      for (let job = queue.shift(); job; job = queue.shift()) {
-        const { nodes } = await call(this.command(), project.path, ['inspect', job, '--run', run.id])
-        found.set(job, stepsOf(job, nodes, run))
-      }
-    }
-    await Promise.all(Array.from({ length: READERS }, reader))
-    return all.flatMap((job) => found.get(job)!)
+    const found = await each(all, async (job) => {
+      const { nodes } = await call(this.command(), project.path, ['inspect', job, '--run', run.id])
+      return stepsOf(job, nodes, run)
+    })
+    return found.flat()
   }
 
   async choose(project: Project, run: Run | undefined, operation: string, choice: Choice, keep: boolean): Promise<void> {
@@ -157,7 +153,7 @@ export class CrewChoice {
   async settle(project: Project, story: (run: Run) => Promise<unknown>): Promise<Run[]> {
     const { choices, runs } = await this.kept(project)
     if (!Object.keys(choices).length) return []
-    const fresh = [...project.runs.values()].filter((run) => own(project, run) && isOpen(run) && !runs.includes(run.id))
+    const fresh = [...project.runs.values()].filter((run) => own(project, run) && isOpen(run) && !isEmpty(run) && !runs.includes(run.id))
     for (const run of fresh) {
       await story(run)
       for (const [operation, choice] of Object.entries(choices)) {
@@ -185,7 +181,7 @@ export class CrewChoice {
   private save(project: Project, operation: string, choice: Choice | undefined): Promise<void> {
     return this.update(project, (kept) => {
       // The first choice is for the runs to come and leaves those that are open now alone.
-      if (!Object.keys(kept.choices).length) kept.runs = [...project.runs.keys()]
+      if (!Object.keys(kept.choices).length) kept.runs = [...project.runs.values()].filter((run) => !isEmpty(run)).map((run) => run.id)
       if (choice) kept.choices[operation] = choice
       else delete kept.choices[operation]
     })

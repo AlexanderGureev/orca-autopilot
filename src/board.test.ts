@@ -27,6 +27,9 @@ test('questions come before a failure, and what is settled does not wait', () =>
   const failed = { state: 'attention', live: false, attention: [{ kind: 'failed', nodeId: 'J1/impl', jobId: 'J1', attemptId: 'a1' }] }
   assert.deepEqual([of(failed), of(failed, none, true)], [['A a1'], []])
   assert.deepEqual([of({ live: false }), of({ live: false, state: 'queued' }), of({ mode: 'pause' }), of({})], [['A 1'], [], [], []])
+  // What the person has stopped waits quietly, but a driver that died does not, whatever it cut off.
+  const cut = { live: false, attention: [{ requestId: 'Q1', nodeId: 'J1/impl', jobId: 'J1', outcome: 'unknown' }], counts: { requests: 1, steps: {} } }
+  assert.deepEqual([of({ ...cut, mode: 'stopped' }), of(cut), of({ ...cut, live: true })], [[], ['A 1'], ['Q1']])
 })
 
 test('the board names a branch only where a project is there twice and leaves out empty worktrees', () => {

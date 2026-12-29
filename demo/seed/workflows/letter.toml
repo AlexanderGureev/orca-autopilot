@@ -1,0 +1,19 @@
+version = 1
+description = "A letter to customers: a draft from your brief and a second pair of eyes"
+inputs = ["topic", "discount", "tone", "subscribers"]
+
+[[nodes]]
+id = "letter"
+uses = "shop.letter@1"
+inputs.topic = { from = "input.topic" }
+inputs.discount = { from = "input.discount" }
+inputs.tone = { from = "input.tone" }
+inputs.subscribers = { from = "input.subscribers" }
+
+[[nodes]]
+id = "proofread"
+uses = "shop.proofread@1"
+after = ["letter"]
+
+[outputs]
+letter = { from = "letter.text" }

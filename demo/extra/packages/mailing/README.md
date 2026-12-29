@@ -1,0 +1,3 @@
+# Mailing
+
+Sends letters.

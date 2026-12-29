@@ -37,6 +37,7 @@ button, textarea, input { font: inherit; color: inherit; }
 button { cursor: pointer; }
 p, h1, h2 { margin: 0; }
 :focus-visible { outline: 2px solid var(--orca-ring, #6b8afd); outline-offset: 1px; }
+body:not([data-keys]) :is(button, summary):focus-visible { outline: none; }
 [hidden], #note:empty { display: none !important; }
 
 header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
@@ -182,6 +183,54 @@ button.step:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-a
 [data-mode='board'] .group { margin-top: 18px; }
 [data-mode='board'] .group:first-child { margin-top: 2px; }
 
+/* The rest of what can be done with a run. It opens above the buttons, so they stay under the pointer. */
+.menu { flex-basis: 100%; margin-bottom: 6px; padding: 4px; border: 1px solid var(--line); border-radius: 6px; }
+.menu button { display: block; width: 100%; padding: 7px 8px; border: 0; border-radius: 4px; background: none; text-align: left; }
+.menu button:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-accent-foreground, #171717); }
+.menu small { display: block; color: var(--quiet); font-size: 12px; }
+.sure { flex: 1; padding: 5px 8px; }
+.sure h2 { color: var(--strong); font-size: 14px; font-weight: 600; margin-bottom: 4px; }
+.sure p { font-size: 12.5px; }
+.sure .button { border-color: var(--line); }
+.sure .button.main { border-color: var(--fill); }
+.button.main.danger, .sure .button.main.danger { background: #b91c1c; border-color: #b91c1c; }
+.button.main.danger:hover { background: #991b1b; }
+
+/* The settings of the project have changed. One quiet line, and the rest on demand. */
+details.outdated { margin: 0 8px 12px; }
+details.outdated p { margin: 4px 0 0 16px; color: var(--quiet); font-size: 12.5px; }
+
+.sources { display: flex; flex-wrap: wrap; gap: 2px; margin: 0 8px 10px; padding: 2px; width: fit-content; max-width: calc(100% - 16px); border-radius: 7px; background: var(--orca-muted, #f4f4f4); }
+.sources button { padding: 4px 10px; border: 0; border-radius: 5px; background: none; color: var(--quiet); font-size: 12.5px; }
+.sources button:hover { color: inherit; }
+.sources button[aria-pressed='true'] { background: var(--surface); color: var(--strong); box-shadow: 0 0 0 1px var(--line); }
+.package { display: flex; align-items: baseline; gap: 8px; padding: 8px; }
+.package .name { color: var(--strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.package .version { display: flex; gap: 6px; flex: none; margin-left: auto; color: var(--quiet); font: 12px var(--orca-font-mono, ui-monospace, monospace); }
+.package b { color: var(--signal); font-weight: 600; }
+.package + .group { margin-top: 12px; }
+.group + .group { margin-top: 6px; }
+.item.row { grid-template-columns: minmax(0, 1fr) auto; margin-bottom: 6px; }
+
+.item.flow { display: block; padding: 10px 8px; }
+.item.flow .name { display: block; }
+.item.flow .sub { display: block; margin-top: 1px; }
+.about { margin: 2px 8px 14px; }
+.about.quiet { margin-bottom: 8px; }
+.shell { margin: 0 8px; }
+.fields { display: grid; gap: 14px; margin: 0 8px 8px; }
+.field { display: grid; gap: 5px; }
+.field small { display: block; color: var(--quiet); font-size: 12px; }
+.field :is(textarea, select, input:not([type='checkbox'])) {
+  width: 100%; min-width: 0; padding: 7px 9px; border: 1px solid var(--orca-input, #d4d4d4); border-radius: 6px; background: var(--surface);
+}
+.field textarea { field-sizing: content; min-height: 34px; max-height: 40vh; resize: none; }
+.field.flag { display: flex; align-items: center; gap: 9px; }
+.field.flag input { accent-color: var(--fill); margin: 0; flex: none; }
+.given { margin: 0 8px 4px; font-size: 12.5px; }
+.given dt { color: var(--quiet); font-size: 12px; }
+.given dd { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 .chooser { margin: 2px 8px 10px; }
 .steps .chooser { margin: 2px 8px 8px var(--rail, 40px); }
 .card .chooser { margin: 10px 0 0; }
@@ -290,6 +339,35 @@ button.file:hover span { text-decoration-color: currentColor; }
 .queue > * { grid-column: 1 / -1; }
 .queue .task { display: grid; grid-template-columns: subgrid; padding: 8px 0; margin: 0; }
 .queue .task .mark { margin-left: 8px; }
+.slot { position: relative; display: grid; grid-template-columns: subgrid; }
+.slot > * { grid-column: 1 / -1; }
+
+/* A task that has not started is dragged by its row. What can be done with it shows only under the pointer. */
+.slot.free { user-select: none; }
+.slot.free .task > .mark, .grip { grid-area: 1 / 1; }
+.grip { display: flex; margin-left: 8px; color: var(--quiet); cursor: grab; opacity: 0; }
+.slot.free:has(> :is(.task, .drop):hover) .grip { opacity: 1; }
+.slot.free:has(> :is(.task, .drop):hover) .task > .mark { opacity: 0; }
+.drop {
+  position: absolute; top: 6px; right: 4px; height: 24px; min-width: 24px; display: grid; place-items: center; padding: 0;
+  border: 0; border-radius: 5px; background: none; color: var(--quiet); font-size: 12px; opacity: 0;
+}
+.slot > .drop { grid-column: auto; }
+.slot.free:has(> :is(.task, .drop):hover) .drop, .drop:is(.yes, .held, :focus-visible) { opacity: 1; }
+button.drop:hover { background: color-mix(in srgb, var(--orca-foreground, #171717) 12%, var(--surface)); color: inherit; }
+.slot.free:has(> :is(.task, .drop):hover) .state { translate: -24px; }
+.slot.free:has(> :is(.task, .drop):hover) .name { padding-right: 24px; }
+.slot.free:has(> .drop:hover) .task { background: var(--orca-accent, #f0f0f0); color: var(--orca-accent-foreground, #171717); }
+.slot.asks .state { visibility: hidden; }
+button.drop.yes, button.drop.yes:hover { padding: 0 9px; background: #b91c1c; color: #fff; }
+.drop.held { padding: 0 6px; background: var(--orca-accent, #f0f0f0); }
+.slot.leaving { opacity: .4; }
+.sorting .slot { transition: transform .16s cubic-bezier(.2, 0, .2, 1); }
+.sorting .slot.lifted { z-index: 1; transition: none; cursor: grabbing; }
+.lifted > :not(.task) { display: none; }
+.lifted .task, .lifted .task:hover { background: var(--orca-muted, #f4f4f4); box-shadow: 0 0 0 1px var(--line), 0 8px 22px rgb(0 0 0 / .3); cursor: grabbing; }
+.lifted .grip { opacity: 1; }
+.lifted .task > .mark { opacity: 0; }
 .queue.plain .key { display: none; }
 .queue .long { grid-column: 3 / 5; }
 .queue.plain .name { grid-column: 2 / 4; }
@@ -348,8 +426,9 @@ button.part:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-a
 #note { margin: 0 16px 10px; padding: 9px 11px; border-radius: 6px; background: var(--orca-muted, #f4f4f4); font-size: 12.5px; overflow-wrap: anywhere; }
 footer { display: flex; flex-wrap: wrap; gap: 4px 2px; padding: 9px 8px; border-top: 1px solid var(--line); }
 footer .button { border-color: transparent; }
-footer > .button { padding: 6px 8px; }
+footer > .button { padding: 6px; }
 footer > .end { display: flex; align-items: center; margin-left: auto; }
+footer > .end > .icon { width: 25px; }
 footer > .icon, footer .actions > .icon { margin-left: auto; height: auto; min-height: 30px; }
 
 /* One orange signal, the dot of the logo, is all that moves. It travels while something works and

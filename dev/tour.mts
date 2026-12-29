@@ -1,14 +1,17 @@
 // Walks the demo queue through the panel the way a person does and saves a picture of each state.
-//   node dev/tour.mts queue|question|return|accept|approval|history|session|settings|crew|board|start|failure|missing|flow|conflict|killed|readme
+//   bun dev/tour.mts queue|question|waiting|return|accept|approval|history|session|settings|crew|board|start|arrange|stop|cancel|workflow|sources|packages|failure|missing|flow|conflict|killed|readme
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { chromium, type Page } from 'playwright-core'
+import { call, each } from '../src/ap.ts'
 import { speak } from '../src/text.ts'
 
-const run = promisify(execFile)
+// As bytes, for the same reason as in src/cli.ts.
+const run = (program: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) =>
+  promisify(execFile)(program, args, { ...options, encoding: 'buffer' }).then(({ stdout }) => ({ stdout: stdout.toString() }))
 const route = process.argv[2] ?? 'question'
 const locale = process.env.LOCALE ?? 'en'
 const words = speak(locale)
@@ -17,13 +20,14 @@ const shots = join(root, 'dev/shots')
 mkdirSync(shots, { recursive: true })
 Object.assign(process.env, {
   DEMO_ROOT: join('/tmp/orca-autopilot-tour', `${route}-${locale}`),
-  DEMO_PACE: /^(question|queue|session|flow|readme|crew)$/.test(route) ? '0.4' : '0.12',
+  DEMO_PACE: /^(question|queue|session|flow|readme|crew|arrange|stop)$/.test(route) ? '0.4' : '0.12',
   ...(route === 'failure' && { DEMO_FAIL: 'impl' }),
   ...(route === 'readme' && { DEMO_LANG: locale }),
+  ...(/^(sources|packages)$/.test(route) && { DEMO_EXTRA: '1' }),
   ...(route === 'missing' && { AP: '/nowhere/ap' }),
   ...(route === 'start' && { DEMO_BARE: '1' })
 })
-const tasks = { question: ['012', '013'], return: ['011'], failure: ['013'], missing: ['013'], start: ['010', '013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], settings: ['013'], flow: ['013'], crew: ['010', '013'], board: ['013'], conflict: ['016', '017'], killed: ['013'], queue: ['010', '011', '012', '013', '014'], readme: ['010', '011', '012', '013', '014'] }[route]!
+const tasks = { question: ['012', '013'], waiting: ['012', '015'], return: ['011'], failure: ['013'], missing: ['013'], start: ['010', '013'], accept: ['010'], approval: ['015'], history: ['010'], session: ['013'], settings: ['013'], flow: ['013'], crew: ['010', '013'], board: ['013'], conflict: ['016', '017'], killed: ['013'], arrange: ['010', '011', '012', '013', '014'], stop: ['010', '013', '012'], cancel: ['010', '013'], workflow: ['010'], sources: ['010'], packages: ['010'], queue: ['010', '011', '012', '013', '014'], readme: ['010', '011', '012', '013', '014'] }[route]!
 rmSync(process.env.DEMO_ROOT!, { recursive: true, force: true })
 execFileSync(join(root, 'demo/reset'), ['--force', ...tasks])
 if (route === 'start') {
@@ -128,6 +132,41 @@ const routes: Record<string, () => Promise<void>> = {
     await shot('done')
   },
 
+  // Nothing runs while two tasks wait for the person. A new task and an answer to one of the two still
+  // set the work going, and the other question stays.
+  async waiting() {
+    const status = async () => JSON.parse((await run(join(root, 'demo/ap'), ['status', '--json'], { cwd: join(process.env.DEMO_ROOT!, 'shop') })).stdout).data
+    const until = async (what: string, test: (now: any) => boolean) => {
+      for (const end = Date.now() + 20_000; Date.now() < end; await page.waitForTimeout(200)) if (test(await status())) return
+      throw new Error(`${what}: ${JSON.stringify((await status()).jobs)}`)
+    }
+    const done = (now: any) => now.counts.steps.succeeded
+    await press(words.start)
+    await until('both ask', (now) => !now.live && now.counts.requests === 2)
+    await page.locator('.totals', { hasText: words.asks }).waitFor()
+    await shot('both')
+
+    // The commit of the new task waits for the decision on the one before it, the rest is done.
+    const before = done(await status())
+    await press(words.addShort)
+    await page.locator('[data-pick="010"]').check()
+    await press(words.next)
+    await press(words.confirmAdd)
+    await until('new task', (now) => done(now) > before + 3 && !now.live && now.counts.requests === 2)
+
+    const between = done(await status())
+    await page.locator('[data-act=ask]').click()
+    await page.getByLabel(words.yourAnswer).fill('CSV only.')
+    await press(words.answerAndGo)
+    await until('answered task', (now) => done(now) > between + 3 && !now.live && now.counts.requests === 1)
+    // The panel goes on to the question that is left.
+    await page.getByRole('button', { name: words.approve, exact: true }).waitFor()
+    await shot('one')
+    await press(words.approve)
+    await wait(words.checked)
+    expect('terminals', harness.calls.filter((one) => one.method === 'terminal.create').length, 0)
+  },
+
   // Another agent for a step of the run, and a choice that the next run starts with.
   async crew() {
     const hands = async () => (await page.locator('[data-at=crew]').allTextContents()).map((text) => text.trim())
@@ -206,7 +245,7 @@ const routes: Record<string, () => Promise<void>> = {
     expect('needs', (await group(words.needs)).toSorted(), ['billing', 'clinic'])
     expect('works', await group(words.works), ['atlas'])
     expect('takes', await group(words.takes), ['docs'])
-    expect('quiet', await group(words.calm), ['wiki', 'shop'])
+    expect('quiet', await group(words.calm), ['shop', 'wiki'])
     expect('status bar', harness.bar.text, words.bar.counts(2, 1))
     await shot('all')
 
@@ -287,6 +326,340 @@ const routes: Record<string, () => Promise<void>> = {
     await page.locator('[data-node="J1/"]').click()
     await wait('The check passed')
     await shot('verify')
+  },
+
+  // The order of what has not started, a task less, and in the end a queue without tasks.
+  async arrange() {
+    const order = async () => (await page.locator('[data-task] .key').allTextContents()).join(' ')
+    const row = (task: string) => page.locator(`[data-task=${task}]`)
+    const open = async (task: string) => {
+      await row(task).click()
+      await page.locator(`[data-task=${task}][aria-expanded=true]`).waitFor()
+    }
+    const middle = async (task: string) => {
+      const box = (await row(task).boundingBox())!
+      return [box.x + 120, box.y + box.height / 2] as const
+    }
+    /** Takes a task by its row and holds it at another one. */
+    const hold = async (task: string, over: string, by: number) => {
+      const [[x, y], [, to]] = [await middle(task), await middle(over)]
+      await page.mouse.move(x, y)
+      await page.mouse.down()
+      await page.mouse.move(x, (y + to) / 2, { steps: 4 })
+      await page.mouse.move(x, to + by, { steps: 6 })
+      await page.waitForTimeout(220)
+    }
+    const ap = async () => JSON.parse((await run(join(root, 'demo/ap'), ['queue', '--json'], { cwd: join(process.env.DEMO_ROOT!, 'shop') })).stdout).data.jobs.map((one: any) => one.spec).join(' ')
+    const saved = async (want: string) => {
+      for (let i = 0; i < 60 && (await ap()) !== want; i++) await page.waitForTimeout(100)
+      expect('order in Autopilot', await ap(), want)
+    }
+    const picture = (name: string) => page.screenshot({ path: join(shots, `arrange-${name}-${locale}-light.png`) })
+    await wait(words.start)
+    expect('nothing extra in sight', await page.locator('.drop').evaluateAll((all) => all.filter((one) => getComputedStyle(one).opacity !== '0').length), 0)
+    await shot('calm')
+    await row('J4').hover()
+    await page.waitForTimeout(200)
+    await picture('hover')
+
+    // Up to the top, down to the end, and the order holds without a press on the task.
+    await hold('J4', 'J1', -6)
+    await picture('drag')
+    await page.mouse.up()
+    expect('order at once', await order(), '013 010 011 012 014')
+    expect('opened', await page.locator('[aria-expanded=true][data-task]').count(), 0)
+    await saved('013 010 011 012 014')
+    await hold('J1', 'J5', 6)
+    await page.mouse.up()
+    await saved('013 011 012 014 010')
+    // Let go of, it returns.
+    await hold('J5', 'J4', 0)
+    await page.keyboard.press('Escape')
+    await page.mouse.up()
+    expect('order after Escape', await order(), '013 011 012 014 010')
+    // An open task leaves its steps behind while it moves, and two moves in a row both count.
+    await open('J2')
+    await shot('open')
+    await hold('J2', 'J5', 4)
+    await page.mouse.up()
+    await hold('J1', 'J4', -6)
+    await page.mouse.up()
+    expect('order of two', await order(), '010 013 012 014 011')
+    await saved('010 013 012 014 011')
+    await row('J1').focus()
+    await page.keyboard.press('Alt+ArrowDown')
+    await saved('013 010 012 014 011')
+    await page.waitForTimeout(1_800)
+    expect('order later', await order(), '013 010 012 014 011')
+
+    // The search needs the customer import, so the import cannot leave without it.
+    const cross = (task: string) => page.locator(`button[data-drop=${task}]`)
+    await row('J3').hover()
+    await cross('J3').click()
+    await wait(words.held(['014']))
+    await picture('held')
+
+    // The driver writes to the queue all the time, and a change still gets through.
+    await press(words.start)
+    await page.locator('.task .now').nth(1).waitFor()
+    expect('tasks at work stay', await page.locator('.slot.free').count(), 2)
+    await row('J5').hover()
+    await cross('J5').click()
+    await picture('ask')
+    // Off the row, it asks no more.
+    await row('J4').hover()
+    expect('asks', await page.locator('.drop.yes').count(), 0)
+    await row('J5').hover()
+    await cross('J5').click()
+    await cross('J5').click()
+    await row('J5').waitFor({ state: 'detached' })
+    expect('order', await order(), '013 010 012 011')
+
+    await page.locator('[data-act=more]').click()
+    await shot('menu')
+    await page.locator('[data-act=abort]').click()
+    await shot('cancel')
+    await press(words.keepRun)
+    await page.locator('.sure').waitFor({ state: 'detached' })
+    await page.locator('[data-act=more]').click()
+    await page.locator('[data-act=abort]').click()
+    await page.locator('[data-act=abort-now]').click()
+    await wait(words.empty[0]!)
+
+    // All tasks of a cancelled queue are free again, and a queue may lose its last one.
+    await press(words.add)
+    await page.locator('[data-pick="010"]').check()
+    await press(words.next)
+    await press(words.confirmAdd)
+    await wait(words.start)
+    await row('J1').focus()
+    await page.keyboard.press('Delete')
+    await page.keyboard.press('Enter')
+    await wait(words.empty[0]!)
+    await page.waitForTimeout(1_500)
+    await shot('empty')
+    await press(words.add)
+    await page.locator('[data-pick="013"]').check()
+    await press(words.next)
+    await press(words.confirmAdd)
+    await wait(words.start)
+    expect('order', await order(), '013')
+  },
+
+  // A stop cuts agents off, one press lets them go on, and a cancelled queue leaves what it has done.
+  async stop() {
+    const asked = () => page.locator('.alert').count()
+    await press(words.start)
+    await page.locator('.task .now').nth(1).waitFor()
+    await page.locator('[data-act=more]').click()
+    await page.locator('[data-act=stop]').click()
+    await shot('sure')
+    await press(words.stopNow)
+    await page.locator('.go, .card').locator('[data-act=resume]').waitFor()
+    await shot('stopped')
+    expect('questions', await asked(), 0)
+    expect('marks', await page.locator(`.task .mark[aria-label="${words.marks.wait}"]`).count(), 3)
+    expect('status bar', [harness.bar.text, harness.bar.tone], [`shop · ${words.bar.of(0, 3)}`, 'neutral'])
+    await press(words.resume)
+    await page.locator('.task .now').nth(1).waitFor()
+    await shot('again')
+
+    await page.locator(`.task .mark[aria-label="${words.marks.done}"]`).first().waitFor({ timeout: 40_000 })
+    await page.locator('[data-act=more]').click()
+    await page.locator('[data-act=abort]').click()
+    await wait(words.abortKeeps.slice(0, 20))
+    await shot('cancel')
+    await page.locator('[data-act=abort-now]').click()
+    await wait(words.partDone)
+    // The tasks that were cancelled are gone, what is done stays to be taken.
+    await wait(words.empty[0]!)
+    expect('tasks', await page.locator('[data-task]').count(), 0)
+    await shot('part')
+    await press(words.merge('main'))
+    await wait(words.confirmPart('main'))
+    await press(words.yesMerge)
+    await wait(words.merged('main'))
+    await shot('merged')
+  },
+
+  // A cancelled queue leaves a clean screen and stays among the runs.
+  async cancel() {
+    const shop = join(process.env.DEMO_ROOT!, 'shop')
+    const ap = (...args: string[]) => run(join(root, 'demo/ap'), [...args, '--json'], { cwd: shop })
+    await press(words.start)
+    await page.locator('.task .now').first().waitFor()
+    await page.locator('[data-act=more]').click()
+    await page.locator('[data-act=abort]').click()
+    await page.locator('[data-act=abort-now]').click()
+    await wait(words.empty[0]!)
+    expect('tasks', await page.locator('[data-task]').count(), 0)
+    expect('status bar', harness.bar.visible, false)
+    await shot('clean')
+
+    await press(words.runs)
+    await page.locator('.task[data-run]').click()
+    await page.locator('[data-task]').nth(1).waitFor()
+    await shot('kept')
+    await press(words.toCurrent)
+    await wait(words.empty[0]!)
+
+    await press(words.add)
+    await page.locator('[data-pick="013"]').check()
+    await press(words.next)
+    await press(words.confirmAdd)
+    await press(words.start)
+    await wait(words.checked)
+
+    // A workflow that was cancelled does not hide the result of the queue before it.
+    await ap('run', '--workflow', 'notes').catch(() => 'It stops at the question.')
+    await page.locator('[data-act=ask]').waitFor()
+    const { runId } = JSON.parse((await ap('history')).stdout).data.runs[0]
+    await ap('cancel', '--run', runId).catch(() => 'A cancellation has an exit code of its own.')
+    await wait(words.checked)
+    await shot('before')
+  },
+
+  // Two sources of tasks, each with its own list, and a queue that the project has left behind.
+  async sources() {
+    const source = (name: string) => page.locator(`[data-source=${name}]`)
+    const names = () => page.locator('.pick .name').allTextContents()
+    await wait(words.start)
+    await press(words.addShort)
+    await page.locator('[data-pick="011"]').check()
+    expect('sources', await page.locator('[data-source]').allTextContents(), ['specs', 'tickets'])
+    await shot('specs')
+    await source('tickets').click()
+    await page.locator('[data-pick="cart-total.md"]').waitFor()
+    expect('tickets', await names(), ['cart-total', 'phone-field'])
+    // Tasks of one source are added at a time.
+    expect('next', await page.locator('[data-act=add-next]').isEnabled(), false)
+    await page.locator('[data-pick="cart-total.md"]').check()
+    await shot('tickets')
+    await press(words.next)
+    await wait(words.willAdd)
+    await press(words.confirmAdd)
+    await page.locator('[data-task=J2]', { hasText: 'cart-total' }).waitFor()
+    expect('names once', await page.locator('[data-task=J2] .key').textContent(), '')
+    // The next time it starts where the person was.
+    await press(words.addShort)
+    await page.locator('[data-source=tickets][aria-pressed=true]').waitFor()
+    expect('left', await names(), ['phone-field'])
+    await press(words.back)
+
+    const toml = join(process.env.DEMO_ROOT!, 'shop/autopilot.toml')
+    const saved = readFileSync(toml, 'utf8')
+    expect('fresh', await page.locator('.outdated').count(), 0)
+    appendFileSync(toml, '\n# A comment changes nothing.\n')
+    await page.waitForTimeout(4_000)
+    expect('after a comment', await page.locator('.outdated').count(), 0)
+    writeFileSync(toml, saved.replace('maxParallel = 3', 'maxParallel = 2'))
+    await page.locator('.outdated summary').click()
+    await wait(words.settingsKept)
+    await shot('outdated')
+    writeFileSync(toml, saved)
+    await page.locator('.outdated').waitFor({ state: 'detached' })
+  },
+
+  // The packages of the project, the check for new versions, the update and a project without them.
+  async packages() {
+    const rows = async () => (await page.locator('.package').allTextContents()).map((text) => text.replace(/[0-9a-f]{7}/g, '#'))
+    const shop = join(process.env.DEMO_ROOT!, 'shop')
+    await wait(words.start)
+    await press(words.settings)
+    await page.locator('[data-act=packages]', { hasText: '4' }).waitFor()
+    await shot('settings')
+    await page.locator('[data-act=packages]').click()
+    expect('installed', await rows(), ['analytics#', 'delivery#', 'invoices#', `mailing${words.pinned}v1.0.0`])
+    await shot('installed')
+    await press(words.checkUpdates)
+    await page.locator('.package b').first().waitFor()
+    expect('checked', await rows(), ['analytics#→#', 'delivery#→#', 'invoices#', `mailing${words.pinned}v1.0.0`])
+    await wait(words.queueKeeps)
+    const lock = () => readFileSync(join(shop, 'autopilot.lock'), 'utf8')
+    const before = lock()
+    await shot('checked')
+    await press(words.updateAll)
+    await wait(words.commitThem)
+    expect('updated', [lock() !== before, await page.locator('.package b').count()], [true, 0])
+    await shot('updated')
+    await press(words.checkUpdates)
+    await wait(words.upToDate)
+    execFileSync('git', ['add', '.'], { cwd: shop })
+    execFileSync('git', ['commit', '-qm', 'Update packages'], { cwd: shop })
+    await page.keyboard.press('Escape')
+    await press(words.toQueue)
+    await page.locator('.outdated').waitFor()
+    // From here on every reading of the queue comes with a warning. One that never ends stops the panel for good.
+    const late = () => new Promise((done) => setTimeout(done, 2_000, 'late'))
+    const read = await each(Array.from({ length: 60 }), () => Promise.race([call(join(root, 'demo/ap'), shop, ['queue']).then(() => 'read'), late()]))
+    expect('readings', [...new Set(read)], ['read'])
+    await press(words.start)
+    await wait(words.checked, 40_000)
+
+    // A clone without the installed packages.
+    for (const name of ['autopilot.lock', 'autopilot.vendor']) rmSync(join(shop, name), { recursive: true })
+    await page.locator('[data-act=more]').click()
+    await page.locator('[data-act=flows]').click()
+    await page.locator('#note', { hasText: words.errors.unsynced!.slice(0, 20) }).waitFor()
+    await press(words.settings)
+    await page.locator('[data-act=packages]', { hasText: words.packageChange.added }).click()
+    await wait(words.notSynced[0]!)
+    await shot('missing')
+    await press(words.installAll)
+    await page.locator('.package').first().waitFor()
+    expect('installed again', (await rows()).length, 4)
+  },
+
+  // A workflow of its own: its inputs, its steps and its run beside the queue.
+  async workflow() {
+    const flow = (name: string) => page.locator(`[data-flow=${name}]`).click()
+    await wait(words.start)
+    await page.locator('[data-act=more]').click()
+    await page.locator('[data-act=flows]').click()
+    await page.locator('[data-flow]').first().waitFor()
+    expect('workflows', await page.locator('[data-flow] .name').allTextContents(), ['letter', 'notes', 'prices'])
+    await shot('list')
+
+    // Without inputs the steps come at once.
+    await flow('prices')
+    await wait(words.flowSteps)
+    expect('steps', await steps(), ['suppliers', 'price', 'report', 'order'])
+    await shot('plain')
+    await page.keyboard.press('Escape')
+
+    await flow('letter')
+    expect('order of the author', await page.locator('[data-field]').evaluateAll((all) => all.map((one) => (one as HTMLElement).dataset.field)), ['topic', 'discount', 'tone', 'subscribers'])
+    expect('next', await page.locator('[data-act=flow-next]').isEnabled(), false)
+    await shot('form')
+    await page.locator('[data-field=topic]').fill("Winter boots are here.\nIt's a good week to try them.")
+    await page.locator('[data-field=discount]').fill('95')
+    await page.locator('[data-field=tone]').selectOption('formal')
+    await page.locator('[data-field=subscribers]').check()
+    await press(words.next)
+    // Autopilot knows the limits, and the form keeps what was entered.
+    await wait(words.badField('Discount, %', 'maximum = 90'))
+    expect('focus', await page.evaluate(() => (document.activeElement as HTMLElement).dataset.field), 'discount')
+    await shot('refused')
+    await page.locator('[data-field=discount]').fill('15')
+    await page.keyboard.press('Enter')
+    await wait(words.flowSteps)
+    expect('steps', await steps(), ['letter', 'proofread'])
+    await shot('steps')
+    await press(words.change)
+    expect('kept', [await page.locator('[data-field=topic]').inputValue(), await page.locator('[data-field=subscribers]').isChecked()], ["Winter boots are here.\nIt's a good week to try them.", true])
+    await press(words.next)
+    await press(words.launch)
+
+    await page.getByText(words.toCurrent).waitFor()
+    await page.locator('[data-step].run').first().waitFor()
+    await shot('running')
+    await page.getByText(words.finished, { exact: true }).waitFor()
+    await wait("It's a good week to try them.")
+    await wait('Dear customers')
+    await shot('done')
+    expect('terminals', harness.calls.filter((one) => one.method === 'terminal.create').length, 0)
+    await press(words.toCurrent)
+    await wait(words.start)
   },
 
   // The log of a working step grows on screen and does not lose what the person opened.
@@ -470,9 +843,8 @@ const routes: Record<string, () => Promise<void>> = {
     writeFileSync(join(process.env.DEMO_ROOT!, 'home/fail'), '')
     await press(`${words.again}: codex`)
     await wait(words.checked)
-    const { params } = harness.calls.filter((one) => one.method === 'terminal.create').at(-1)!
     expect('agent', await page.locator('[data-step]', { hasText: 'impl' }).locator('.who').textContent(), 'codex')
-    expect('retry', / retry --run \S+ --confirm [0-9a-f]{64} -- J1\/impl$/.test(params.command), true)
+    expect('terminals', harness.calls.filter((one) => one.method === 'terminal.create').length, 0)
   },
 
   // Programs, a foreach over what one of them returned, a skipped step and a file to read.
@@ -542,6 +914,8 @@ const routes: Record<string, () => Promise<void>> = {
     await page.locator('.said').first().waitFor()
     harness.kill()
     await wait(words.phase.stopped)
+    // The end of a driver nobody has asked for is worth a line in the log.
+    expect('driver log', harness.logs.splice(0).map((line) => line.split(':')[0]), ['driver'])
     await shot('stopped')
     expect('clocks', await page.locator('[data-since]').count(), 0)
   },

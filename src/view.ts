@@ -1,5 +1,5 @@
 // Turns Autopilot's JSON into what the panel shows. No processes and no clock here.
-import { working } from './graph.ts'
+import { halted, working } from './graph.ts'
 import { firstLine } from './markdown.ts'
 import type { Mark, Output, Question, Result, Row, Run, Task } from './protocol.ts'
 import { program, span, type Story } from './story.ts'
@@ -65,29 +65,50 @@ export function progress(summary: any): { direct: boolean; ready: number; total:
     : { direct, ready: tasks(summary).filter((task) => task.mark === 'done').length, total: summary.jobs.length }
 }
 
+/** The steps that were cut off, as far as the person has not let them start anew. */
+export const cut = (summary: any): any[] => halted(summary).filter((one) => one.requestId)
+
+/** The requests that wait for an answer. A step that was cut off only waits for the run to go on. */
+export function questions(summary: any): any[] {
+  const waits = new Set(cut(summary))
+  return summary.attention.filter((one: any) => one.requestId && !waits.has(one))
+}
+
+const nameOf = (job: any): string => {
+  const { key, name } = taskTitle(job)
+  return key || name
+}
+const waitsFor = (job: any): string[] => [...new Set<string>([...job.dependencies, ...job.after])]
+
+/** What the person can still change about the tasks that have not started. */
+function free(jobs: any[], story: Story | undefined): Map<string, NonNullable<Task['free']>> {
+  const begun = new Set([...story?.attempts.values() ?? []].map((one) => one.job))
+  const waiting = jobs.filter((job) => !begun.has(job.jobId) && !/^(completed|cancelled)$/.test(job.progress.kind))
+  return new Map(waiting.map((job) => [job.jobId, { holds: jobs.filter((other) => waitsFor(other).includes(job.jobId)).map(nameOf) }]))
+}
+
 const AGENTS = 4
 
-export function tasks(summary: any, story?: Story): Task[] {
+export function tasks(summary: any, story?: Story, open = false): Task[] {
   const jobs: any[] = summary.jobs
   const byId = new Map(jobs.map((job) => [job.jobId, job]))
   const active = working(summary)
+  const idle = new Set(halted(summary).map((one) => one.jobId))
+  for (const one of questions(summary)) idle.delete(one.jobId)
+  const places = open ? free(jobs, story) : undefined
 
   return jobs.map((job) => {
     const kind = MARKS[job.progress.kind] ?? 'wait'
     // Nothing runs without a driver, whatever was dispatched before it died.
-    const mark = kind === 'run' && !summary.live ? 'wait' : kind
+    const mark = (kind === 'run' && !summary.live) || (kind === 'ask' && idle.has(job.jobId)) ? 'wait' : kind
     const after = mark === 'wait'
-      ? [...new Set<string>([...job.dependencies, ...job.after])]
-          .map((id) => byId.get(id))
-          .filter((other) => other && other.progress.kind !== 'completed')
-          .map((other) => taskTitle(other))
-          .map(({ key, name }) => key || name)
+      ? waitsFor(job).map((id) => byId.get(id)).filter((other) => other && other.progress.kind !== 'completed').map(nameOf)
       : []
     const own = [...(story?.attempts.values() ?? [])].filter((one) => one.job === job.jobId && !/^@/.test(one.node))
     const agents = [...new Set(own.filter((one) => one.kind === 'agent').map((one) => one.who))].slice(0, AGENTS)
     const git = new Set(own.filter((one) => /^git\./.test(one.uses)).map((one) => one.node))
     const conflict = own.some((one) => one.kind === 'agent' && git.has(one.node)) || undefined
-    return { id: job.jobId, ...taskTitle(job), mark, after, agents, conflict, ...span(own, active), now: mark === 'run' ? now(job.jobId, summary, story) : undefined }
+    return { id: job.jobId, ...taskTitle(job), mark, after, agents, conflict, ...span(own, active), now: mark === 'run' ? now(job.jobId, summary, story) : undefined, free: places?.get(job.jobId) }
   })
 }
 
@@ -133,7 +154,7 @@ export function taskOutputs(details: any, summary: any): Output[] {
 /** The task the panel opens until the person picks another: the only one, or the first that works now. */
 export function activeTask(summary: any): string | undefined {
   if (summary.jobs.length === 1) return summary.jobs[0].jobId
-  return summary.counts.requests ? undefined : tasks(summary).find((task) => task.mark === 'run')?.id
+  return questions(summary).length ? undefined : tasks(summary).find((task) => task.mark === 'run')?.id
 }
 
 /** A document of the version under approval, by its Git object. */
@@ -221,7 +242,10 @@ function approval(shown: any, summary: any, documents: Document[]): Omit<Questio
 }
 
 /** A question in one line. The criteria of an approval say nothing without their spec. */
-export const gist = (shown: any): string => (shown.subject === ACCEPT ? '' : firstLine(shown.message))
+export const gist = (shown: any): string => (shown.subject === ACCEPT || shown.retry ? '' : firstLine(shown.message))
+
+/** The path of a step without its task. */
+const stepOf = ({ nodeId, jobId }: any): string => String(nodeId ?? '').replace(`${jobId}/`, '')
 
 export function question(shown: any, summary: any, documents: Document[] = []): Question {
   const job = summary.jobs.find((one: any) => one.jobId === shown.jobId)
@@ -230,6 +254,7 @@ export function question(shown: any, summary: any, documents: Document[] = []): 
     jobId: shown.jobId,
     task: job ? taskName(job) : shown.nodeId,
     kind: shown.kind,
+    retry: shown.retry ? stepOf(shown) : undefined,
     ...(shown.kind === 'approval' ? approval(shown, summary, documents) : { text: shown.message })
   }
 }
@@ -241,12 +266,17 @@ export function phase(summary: any): Run['phase'] {
     case 'cancelled': return 'cancelled'
     default:
       if (!summary.live) return 'stopped'
+      if (summary.mode === 'stopped' || summary.mode === 'abandon') return 'stopping'
       return summary.mode === 'normal' ? 'running' : 'paused'
   }
 }
 
 export const hasResult = (summary: any): boolean =>
   summary.state === 'succeeded' && !!summary.gitResult?.resultSha && summary.gitResult.resultSha !== summary.gitResult.baseSha
+
+/** The same, or what a cancelled queue had finished by then. It is there to take but asks for nothing. */
+export const canTake = (summary: any): boolean =>
+  hasResult(summary) || (summary.state === 'cancelled' && !!summary.gitResult?.partial && summary.gitResult.resultSha !== summary.gitResult.baseSha)
 
 const STATES: Record<string, Mark> = { succeeded: 'done', cancelled: 'cancel', running: 'run' }
 
@@ -266,7 +296,7 @@ export function row(line: any, summary: any, branch: string, merged: boolean | u
     ...base,
     title: title(summary),
     phase: now,
-    mark: summary.counts.requests && !line.closed ? 'ask' : summary.state === 'attention' ? 'fail' : STATES[summary.state] ?? 'wait',
+    mark: questions(summary).length && !line.closed ? 'ask' : summary.state === 'attention' ? 'fail' : STATES[summary.state] ?? 'wait',
     ready,
     total,
     at: number(summary.finishedAt) ?? number(summary.startedAt),
@@ -276,13 +306,15 @@ export function row(line: any, summary: any, branch: string, merged: boolean | u
 
 export function run(
   summary: any,
-  extra: { story?: Story; open?: Run['open']; question?: Question; failure?: Pick<NonNullable<Run['failure']>, 'reason' | 'again' | 'operation' | 'next'> }
+  extra: { story?: Story; arrange?: boolean; open?: Run['open']; question?: Question; failure?: Pick<NonNullable<Run['failure']>, 'reason' | 'again' | 'operation' | 'next'> }
     & Partial<Pick<Result, 'merged' | 'folder' | 'obstacle'>>
 ): Run {
   const failed = summary.attention.find((one: any) => one.kind === 'failed')
   const job = failed && summary.jobs.find((one: any) => one.jobId === failed.jobId)
   const git = summary.gitResult
   const now = phase(summary)
+  const names = new Map<string, string>(summary.jobs.map((one: any) => [one.jobId, summary.queueWorkspace ? nameOf(one) : '']))
+  const again = cut(summary).map((one) => ({ request: one.requestId, task: names.get(one.jobId) ?? '', step: stepOf(one) }))
 
   return {
     id: summary.runId,
@@ -293,20 +325,21 @@ export function run(
     since: number(summary.startedAt),
     finishedAt: number(summary.finishedAt),
     durationMs: number(summary.durationMs),
-    tasks: tasks(summary, extra.story),
+    tasks: tasks(summary, extra.story, extra.arrange),
     open: extra.open,
     question: extra.question,
-    moreQuestions: Math.max(0, summary.counts.requests - 1),
+    moreQuestions: Math.max(0, questions(summary).length - 1),
+    cut: again.length ? again : undefined,
     failure: failed && {
       task: job ? taskName(job) : failed.jobId,
       node: String(failed.nodeId ?? ''),
-      step: String(failed.nodeId ?? '').replace(`${failed.jobId}/`, ''),
+      step: stepOf(failed),
       reason: extra.failure?.reason ?? '',
       again: extra.failure?.again,
       operation: extra.failure?.operation,
       next: extra.failure?.next
     },
-    result: hasResult(summary) ? {
+    result: canTake(summary) ? {
       files: git.filesChanged,
       added: git.additions,
       removed: git.deletions,

@@ -20,6 +20,11 @@ export interface Task {
   ms?: number
   /** The step that works now, and how many more do. */
   now?: { kind: Kind; name: string; who: string; more: number }
+  /**
+   * It has not started, so its place in the queue on screen can still change. `holds` are the tasks that
+   * wait for it: it cannot leave the queue without them.
+   */
+  free?: { holds: string[] }
 }
 
 export interface StepRow {
@@ -174,6 +179,8 @@ export interface Question {
   subject?: Output[]
   /** The approval word for word, with its subject and exact revision. */
   details?: string
+  /** The step to run again: it was cut off, and nobody knows what it has done. */
+  retry?: string
 }
 
 export interface Result {
@@ -196,7 +203,8 @@ export interface Run {
   direct: boolean
   ready: number
   total: number
-  phase: 'queued' | 'running' | 'paused' | 'stopped' | 'done' | 'cancelled'
+  /** stopping: the steps at work are being cut off. */
+  phase: 'queued' | 'running' | 'paused' | 'stopping' | 'stopped' | 'done' | 'cancelled'
   live: boolean
   since?: number
   finishedAt?: number
@@ -205,6 +213,8 @@ export interface Run {
   open?: { task: string; steps: StepRow[]; outputs: Output[] }
   question?: Question
   moreQuestions: number
+  /** The steps a halt has cut off. They start anew when the run goes on, by the requests named here. */
+  cut?: { request: string; task: string; step: string }[]
   /** `again` is how Autopilot lets the step run once more, if it does. */
   failure?: {
     task: string; node: string; step: string; reason: string; again?: 'resume' | 'retry'
@@ -243,8 +253,12 @@ export interface View {
   branch: string
   problem?: { code: string; message: string }
   run?: Run
+  /** The open queue behind the empty screen: all its tasks were removed. */
+  queue?: string
   /** A driver was started and has not shown itself yet. */
   starting?: boolean
+  /** The project has changed its definitions since this queue was created, and the queue keeps the old ones. */
+  outdated?: boolean
   /** The shown run is not the current one: the person picked it in the list. */
   picked?: boolean
   /** Other open runs of this project that wait for an answer. */
@@ -269,6 +283,8 @@ export interface View {
 
 export interface Item {
   key: string
+  /** The number of the task. Missing when the title says the same. */
+  number?: string
   title: string
   references: string[]
   problem?: string
@@ -285,7 +301,7 @@ interface Spot {
 export interface Need extends Spot {
   key: string
   run: string
-  kind: 'question' | 'approval' | 'failure' | 'stopped'
+  kind: 'question' | 'approval' | 'retry' | 'failure' | 'stopped'
   task: string
   step: string
   /** The question or the reason. Empty for an approval of criteria. */
@@ -329,6 +345,54 @@ export interface Board {
   calm: Calm[]
 }
 
+/** What a workflow asks for before it starts. */
+export interface Field {
+  name: string
+  /** A list has one text a line. */
+  kind: 'text' | 'file' | 'number' | 'flag' | 'choice' | 'list'
+  about?: string
+  options?: string[]
+  /** An empty text is fine too. */
+  optional?: boolean
+  /** Of a number. */
+  min?: number
+  max?: number
+}
+
+/** A workflow of the project that runs by itself, beside the queue. */
+export interface Flow {
+  name: string
+  about?: string
+  fields: Field[]
+  /** The command for a terminal, when the panel has no field for one of the inputs. */
+  command?: string
+}
+
+/** A Git package of the project. */
+export interface Package {
+  name: string
+  /** Its tag or the beginning of its commit. */
+  version: string
+  /** autopilot.toml names the exact version, so an update does not touch it. */
+  pinned: boolean
+  /** What an update would do, once that is known. */
+  change?: 'added' | 'updated' | 'removed'
+  next?: string
+}
+
+export interface Packages {
+  list: Package[]
+  /** The installed ones are not those that autopilot.toml declares. */
+  unsynced?: boolean
+  /** The repositories were asked for new versions, and an update would change something. */
+  checked?: boolean
+  changed?: boolean
+  /** autopilot.lock or autopilot.vendor are not committed. */
+  dirty: boolean
+  /** An open queue goes on with the versions it was created with. */
+  queue?: boolean
+}
+
 export type Failure = { ok: false; code: string; message: string }
 export type Reply = { ok: true } | Failure
 
@@ -345,7 +409,12 @@ declare module 'orca' {
     'run.answer': { input: Target & { question: string; text: string }; output: Reply }
     'run.decide': { input: Target & { question: string; approve: boolean }; output: Reply }
     'run.pause': { input: Target; output: Reply }
-    'run.continue': { input: Target; output: Reply }
+    /** `again` names the requests of the steps that were cut off: the person lets them run once more. */
+    'run.continue': { input: Target & { again?: string[] }; output: Reply }
+    /** Cuts off the steps at work. The run can go on later. */
+    'run.stop': { input: Target; output: Reply }
+    /** Ends the run for good. Its history and what it has finished stay. */
+    'run.cancel': { input: Target; output: Reply }
     'run.start': { input: Target; output: Reply }
     'run.screen': { input: Target; output: Reply }
     /** Starts the chosen agent on the question, the failure, the finished run or one step. */
@@ -375,9 +444,26 @@ declare module 'orca' {
     'result.review': { input: Target; output: Reply }
     'result.merge': { input: Target; output: Reply }
     'result.tidy': { input: Target; output: Reply }
-    'queue.items': { input: Target; output: { items: Item[] } | Failure }
-    'queue.preview': { input: Target & { keys: string[] }; output: { added: string[] } | Failure }
-    'queue.add': { input: Target & { keys: string[] }; output: Reply }
+    /**
+     * The free tasks of a source. `source` is there only when the project has more than one, and
+     * `sources` is missing when Autopilot is too old to name them.
+     */
+    'queue.items': { input: Target & { source?: string }; output: { items: Item[]; sources?: string[]; source?: string } | Failure }
+    'queue.preview': { input: Target & { keys: string[]; source?: string }; output: { added: string[] } | Failure }
+    'queue.add': { input: Target & { keys: string[]; source?: string }; output: Reply }
+    /** Both only for a task that has not started. Without `before` it goes to the end. */
+    'queue.move': { input: Target & { id: string; before?: string }; output: Reply }
+    'queue.remove': { input: Target & { id: string }; output: Reply }
+    /** The Git packages: the installed ones, what an update would change, and the update itself. */
+    'packages.get': { input: { project: string }; output: Packages | Failure }
+    'packages.check': { input: { project: string }; output: Packages | Failure }
+    'packages.update': { input: { project: string }; output: Packages | Failure }
+    /** The workflows that run beside the queue. They belong to the project, whatever run is on screen. */
+    'flows.list': { input: { project: string }; output: { flows: Flow[] } | Failure }
+    /** Checks the inputs and shows the steps. Nothing starts. */
+    'flow.plan': { input: { project: string; name: string; values: Record<string, string> }; output: { steps: StepRow[] } | Failure }
+    /** Starts it in a terminal and turns the panel to its run. */
+    'flow.start': { input: { project: string; name: string; values: Record<string, string> }; output: Reply }
     /** Shows all projects, or goes back to the one that is open in Orca. */
     'board.open': { input: { open: boolean }; output: View }
     /** Opens a project from the board without switching Orca to it. */

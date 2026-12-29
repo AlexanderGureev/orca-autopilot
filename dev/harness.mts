@@ -1,10 +1,15 @@
 // Runs the plugin's real worker and panel without Orca. The page talks to the worker over HTTP, and
-// "terminals" are plain child processes. Everything else, ap included, is real.
-import { execFileSync, spawn } from 'node:child_process'
+// a "terminal" opens nothing. Everything else, ap and its drivers included, is real.
+import { execFileSync } from 'node:child_process'
 import { createServer, type ServerResponse } from 'node:http'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { stripTypeScriptTypes } from 'node:module'
+import * as modules from 'node:module'
 import { join, resolve } from 'node:path'
+
+// Orca runs the worker on Bun, so the harness runs on both.
+const { Bun } = globalThis as any
+const strip = (text: string): string =>
+  Bun ? new Bun.Transpiler({ loader: 'ts', target: 'browser' }).transformSync(text) : modules.stripTypeScriptTypes(text)
 
 const root = resolve(import.meta.dirname, '..')
 const src = join(root, 'src')
@@ -32,7 +37,6 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   const logs: string[] = []
   const pages = new Set<ServerResponse>()
   const handlers = new Map<string, (input: any, context: any) => any>()
-  const children = new Set<ReturnType<typeof spawn>>()
   const self: any = { calls, logs, bar: undefined }
 
   const workspace = { id: 'shop', kind: 'worktree', name: 'shop', project: 'shop', projectId: 'p1', path: shop, branch: 'main', hostId: 'local' }
@@ -88,14 +92,7 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
     'workspace.readContext': () => context,
     'terminal.list': () => ({ terminals: [], truncated: false }),
     'terminal.focus': () => ({ focused: true }),
-    'terminal.create': ({ command, workspaceId }) => {
-      if (!/ watch /.test(command)) {
-        const child = spawn('/bin/sh', ['-c', command.replace(/^\S+ \S+/, '$& --json')], { cwd: more.find((one) => one.id === workspaceId)?.path ?? shop, stdio: 'ignore' })
-        children.add(child)
-        child.on('close', () => children.delete(child))
-      }
-      return { terminalId: `t${calls.length}` }
-    },
+    'terminal.create': () => ({ terminalId: `t${calls.length}` }),
     'statusBar.update': (params) => ((self.bar = params), { ok: true })
   }
   const call = async (method: string, params: any) => {
@@ -188,7 +185,7 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
       const text = readFileSync(join(src, name), 'utf8')
       if (name.endsWith('.ts')) {
         response.writeHead(200, { 'content-type': 'text/javascript' })
-        response.end(stripTypeScriptTypes(text))
+        response.end(strip(text))
       } else {
         response.writeHead(200, { 'content-type': name.endsWith('.css') ? 'text/css' : 'text/html' })
         response.end(name === 'panel.html' ? text.replace('</title>', `</title>${shim}`) : text)
@@ -203,13 +200,19 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   worker.default(orca)
 
   self.url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`
-  self.kill = () => children.forEach((child) => child.kill('SIGKILL'))
+  // A driver leads a session of its own and outlives the worker. What it runs has other names.
+  self.kill = () => {
+    for (const line of execFileSync('ps', ['-axo', 'pid=,pgid=,command=']).toString().split('\n')) {
+      const [, pid, group, command] = /^\s*(\d+)\s+(\d+) (.*)$/.exec(line) ?? []
+      if (pid && pid === group && command!.startsWith(realpathSync(process.env.DEMO_ROOT!)) && !/ internal-(exec|guard) /.test(command!)) process.kill(Number(pid), 'SIGKILL')
+    }
+  }
   self.close = async () => {
     worker.deactivate()
     for (const page of pages) page.end()
     server.closeAllConnections()
     server.close()
-    await Promise.all([...children].map((child) => new Promise((end) => child.once('close', end))))
+    self.kill()
   }
   return self
 }

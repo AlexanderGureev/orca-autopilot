@@ -45,6 +45,17 @@ agent = "claude"
 description = "Draft the release notes"
 instruction = "Demo. Draft the release notes and ask the owner about their tone."
 
+[operations."shop.letter@1"]
+kind = "agent"
+agent = "claude"
+description = "Write a letter to customers"
+instruction = "Demo. Write the letter from the brief."
+inputs.topic = { type = "string", minLength = 1, description = "What the letter is about" }
+inputs.discount = { type = "integer", minimum = 0, maximum = 90, description = "Discount, %" }
+inputs.tone = { type = "string", enum = ["friendly", "formal"], description = "Tone" }
+inputs.subscribers = { type = "boolean", description = "Only for subscribers" }
+outputs.text = { type = "string" }
+
 [operations."shop.proofread@1"]
 kind = "agent"
 agent = "codex"

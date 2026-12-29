@@ -3,8 +3,9 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { ApError, call, follow, type Stream } from './ap.ts'
+import { ApError, call, each, follow, type Stream } from './ap.ts'
 import { newStory, type Story, tell } from './story.ts'
+import { canTake, questions } from './view.ts'
 
 const NEAR_MS = 3_000
 const BOARD_MS = 10_000
@@ -12,7 +13,6 @@ const FAR_MS = 30_000
 // A driver takes a moment to start, and the person who started it is looking.
 const SOON_MS = 400
 const START_MS = 10_000
-const READERS = 4
 
 export interface Run {
   id: string
@@ -23,6 +23,8 @@ export interface Run {
   story: Story
   reading?: Promise<void>
   stream?: Stream
+  /** Of an open queue on screen: the project has other definitions by now. */
+  outdated?: boolean
   merged?: { key: string; value: boolean }
 }
 
@@ -51,17 +53,22 @@ const known = (error: unknown) => (error instanceof ApError ? error : new ApErro
 /** Every worktree of a repository lists the runs of all branches. */
 export const own = (project: Project, run: Run) => !run.row.branch || short(run.row.branch) === project.branch
 
+/** Cancelled with nothing to take. A person can do nothing more with it, so only the list of runs keeps it. */
+const gone = ({ summary }: Run): boolean => summary?.state === 'cancelled' && !canTake(summary)
+
 export function current(project: Project): Run | undefined {
   const runs = [...project.runs.values()].filter((run) => own(project, run))
-  const open = runs.filter((run) => !run.row.closed)
+  const open = runs.filter((run) => !run.row.closed && !gone(run))
+  // A cancelled queue leaves a clean screen. A cancelled workflow gives it back to the run before.
+  const last = runs.find((run) => run.row.queueWorkspace || !gone(run))
   // The queue is the main work. A direct workflow beside it does not take the screen over.
-  return open.find((run) => run.row.queueWorkspace) ?? open[0] ?? runs[0]
+  return open.find((run) => run.row.queueWorkspace) ?? open[0] ?? (last && !gone(last) ? last : undefined)
 }
 
 export const shown = (project: Project): Run | undefined =>
   (project.picked && project.runs.get(project.picked)) || current(project)
 
-export const asks = (run: Run): boolean => !run.row.closed && run.summary?.counts.requests > 0
+export const asks = (run: Run): boolean => !run.row.closed && !!run.summary && questions(run.summary).length > 0
 
 /** What of a project is on screen: all its runs, one run, or its line among all projects. */
 export type Watched = 'list' | 'run' | 'board' | undefined
@@ -126,6 +133,7 @@ export class Follower {
       for (const [id, run] of before) if (!project.runs.has(id)) run.stream?.stop()
       project.problem = undefined
       await this.read(project)
+      await this.compare(project)
       const { changed, soon } = await this.settle(project)
       project.soon = soon
       for (const run of changed) await this.status(project, run)
@@ -142,17 +150,23 @@ export class Follower {
   async read(project: Project): Promise<void> {
     const all = this.watched(project) === 'list'
     const onScreen = shown(project)
-    const queue = [...project.runs.values()].filter((run) => {
+    const some = [...project.runs.values()].filter((run) => {
       if (run.stream || (run.row.closed && run.summary?.runId && !run.summary.active)) return false
       return all || run === onScreen || (!run.row.closed && (own(project, run) || this.lost(run)))
     })
-    const reader = async () => {
-      for (let run = queue.shift(); run; run = queue.shift()) {
-        await this.status(project, run)
-        if (all) this.changed()
-      }
-    }
-    await Promise.all(Array.from({ length: READERS }, reader))
+    await each(some, async (run) => {
+      await this.status(project, run)
+      if (all) this.changed()
+    })
+  }
+
+  /** Only the queue of the branch is compared with the project, and only while the person looks at it. */
+  private async compare(project: Project): Promise<void> {
+    const run = shown(project)
+    if (this.watched(project) !== 'run' || run !== current(project) || !run?.row.queueWorkspace || run.row.closed) return
+    // Before 1.6.2 a queue did not tell, and not knowing is no reason to worry anybody.
+    const queue = await call(this.command, project.path, ['queue']).catch(() => undefined)
+    run.outdated = queue?.runId === run.id && queue.definitionsChanged === true
   }
 
   /** The branch of the run is in no workspace any more, but its questions still wait. */
@@ -160,7 +174,7 @@ export class Follower {
     return ![...this.projects.values()].some((one) => own(one, run) && one.runs.has(run.id))
   }
 
-  private async status(project: Project, run: Run): Promise<void> {
+  async status(project: Project, run: Run): Promise<void> {
     try {
       run.summary = await call(this.command, project.path, ['status', '--run', run.id])
       run.problem = undefined
@@ -221,6 +235,22 @@ export class Follower {
     const { expected } = project
     return !!expected && expected.run === run.id && Date.now() < expected.until && !run.summary.live
       && (expected.cursor === undefined || expected.cursor === run.summary.cursor)
+  }
+
+  /** Resolves once the driver on its way shows itself or has had its time. */
+  async started(project: Project, run: Run): Promise<void> {
+    while (this.starting(project, run) && !this.stopped) await new Promise((next) => setTimeout(next, SOON_MS))
+  }
+
+  /** The run of a workflow that was just started, once it shows itself among the known ones. */
+  async appeared(project: Project, workflow: string, known: Set<string>): Promise<Run | undefined> {
+    for (const until = Date.now() + START_MS; Date.now() < until && !this.stopped; ) {
+      await this.check(project)
+      const run = [...project.runs.values()].find((one) => !known.has(one.id) && one.row.workflow === workflow)
+      if (run) return run
+      await new Promise((next) => setTimeout(next, SOON_MS))
+    }
+    return undefined
   }
 
   private forget(project: Project): void {

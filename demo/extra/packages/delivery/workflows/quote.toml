@@ -1,0 +1,6 @@
+version = 1
+description = "The price of a courier"
+
+[[nodes]]
+id = "quote"
+uses = "quote@1"

@@ -6,7 +6,7 @@ import { newStory, program, tell } from './story'
 const step = (operation: string, needs: string[] = [], planned: object = {}, status = 'succeeded') =>
   ({ operation, executor: { kind: 'external', argv: ['./bin/x'] }, planned: { needs, after: [], ...planned }, state: { status } })
 const workflow = (needs: string[], parent?: string) => ({ ...step('w@1', needs, { parent }), executor: { kind: 'workflow' } })
-const summary = { live: false, executors: [], counts: { repairs: { 'J1/author': 1 } } }
+const summary = { live: false, executors: [], attention: [], counts: { repairs: { 'J1/author': 1 } } }
 const read = (nodes: object, job: string, story = newStory()) =>
   graph(job, nodes as any, summary, story, new Map()).rows.map((row) => [row.name || row.kind, row.from.join()])
 

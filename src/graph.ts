@@ -26,13 +26,17 @@ interface Unit {
 export const working = (summary: any): Set<string> =>
   new Set(summary.live ? summary.executors.map((one: any) => one.attemptId) : [])
 
+/** What was cut off, once nothing works any more. Until then each of these attempts is a question. */
+export const halted = (summary: any): any[] =>
+  summary.live ? [] : summary.attention.filter((one: any) => one.outcome === 'unknown')
+
 const isGit = (operation: string) => /^git\./.test(operation)
 
-function markOf(node: any, live: boolean): Mark {
+function markOf(node: any, live: boolean, idle: boolean): Mark {
   const { status } = node.state
   if (status === 'succeeded') return 'done'
   if (status === 'skipped') return 'skip'
-  if (node.requestId) return 'ask'
+  if (node.requestId && !idle) return 'ask'
   if (status === 'running') return live ? 'run' : 'wait'
   if (status === 'failed' || status === 'rejected') return 'fail'
   if (status === 'cancelled') return 'cancel'
@@ -50,6 +54,9 @@ export function graph(job: string, nodes: Record<string, any>, summary: any, sto
   // Steps of a queue job start with its ID, steps of a direct workflow do not.
   const prefix = all.some((id) => id.startsWith(`${job}/`)) ? `${job}/` : ''
   const active = working(summary)
+  // A step that was cut off starts anew when the run goes on, so it waits like the others.
+  const idle = new Set(halted(summary).map((one) => one.nodeId))
+  const markAt = (id: string, live = summary.live) => markOf(nodes[id], live, idle.has(id))
   const byNode = new Map<string, Attempt[]>()
   for (const one of story.attempts.values()) byNode.set(one.node, [...(byNode.get(one.node) ?? []), one])
 
@@ -147,7 +154,7 @@ export function graph(job: string, nodes: Record<string, any>, summary: any, sto
   const log = (key: string, ids: string[], fits: (one: Attempt) => boolean): string | undefined => {
     const own = attemptsOf(ids)
     // A failed Git phase has the reason, the others have nothing to read.
-    const some = own.filter((one) => fits(one) || (one.kind === 'local' && one === own.at(-1) && ids.some((id) => markOf(nodes[id], true) === 'fail')))
+    const some = own.filter((one) => fits(one) || (one.kind === 'local' && one === own.at(-1) && ids.some((id) => markAt(id, true) === 'fail')))
     if (!some.length) return undefined
     logs.set(key, some)
     return key
@@ -193,7 +200,7 @@ export function graph(job: string, nodes: Record<string, any>, summary: any, sto
     const members: string[] = nodes[group].planned.foreach.members ?? []
     return members.slice(0, PARTS).map((id, index) => {
       const ids = nodes[id] && !holds(id) ? [id] : inside(id)
-      const mark = together(ids.map((one) => markOf(nodes[one], summary.live)))
+      const mark = together(ids.map((one) => markAt(one)))
       const { since, ms } = span(attemptsOf(ids), active)
       return { id, name: label(group, id, index), mark, since, ms, log: log(id, ids, speaks) }
     })
@@ -212,12 +219,12 @@ export function graph(job: string, nodes: Record<string, any>, summary: any, sto
       const now = agents.at(-1)!
       const { requestId, state } = nodes[now.node]
       const isLast = byNode.get(now.node)!.at(-1) === now
-      const mark: Mark = active.has(now.id) ? 'run' : isLast && requestId ? 'ask' : isLast && state.status === 'failed' ? 'fail' : isLast && state.status === 'running' ? 'wait' : 'done'
+      const mark: Mark = active.has(now.id) ? 'run' : isLast && requestId && !idle.has(now.node) ? 'ask' : isLast && state.status === 'failed' ? 'fail' : isLast && state.status === 'running' ? 'wait' : 'done'
       return { ...row, name: '', kind: 'merge', ...agent(now.node, now, mark), mark, ...time(agents), said: said.get(now.node), log: log(row.id, one.ids, (each) => each.kind === 'agent') }
     }
     if (one.type === 'commit') {
       const own = git.filter((each) => each.kind !== 'agent')
-      const marks = one.ids.map((id) => markOf(nodes[id], summary.live))
+      const marks = one.ids.map((id) => markAt(id))
       const busy = own.some((each) => active.has(each.id))
       const resolver = units.find((other) => other.type === 'merge')
       const late = git.length && git.at(-1)!.kind === 'agent' && resolver
@@ -228,7 +235,7 @@ export function graph(job: string, nodes: Record<string, any>, summary: any, sto
     if (one.type === 'group') {
       const some = parts(one.id)
       const ready = some.filter((part) => part.mark === 'done' || part.mark === 'skip').length
-      const mark = some.length ? together(some.map((part) => part.mark)) : markOf(nodes[one.id], summary.live)
+      const mark = some.length ? together(some.map((part) => part.mark)) : markAt(one.id)
       return {
         ...row, ...about(one.id, mark), mark,
         ...span(attemptsOf(one.ids), active), parts: some, ready
@@ -236,7 +243,7 @@ export function graph(job: string, nodes: Record<string, any>, summary: any, sto
     }
     const id = one.id
     const own = byNode.get(id) ?? []
-    const mark = markOf(nodes[id], summary.live)
+    const mark = markAt(id)
     const repairs = own.filter((each) => each.turn === 'repair' && speaks(each)).length
     return {
       ...row, ...about(id, mark), mark, ...time(own), said: said.get(id), log: log(id, [id], speaks),
@@ -248,6 +255,6 @@ export function graph(job: string, nodes: Record<string, any>, summary: any, sto
 
   function finished(one: Unit): boolean {
     if (one.type === 'merge') return !git.some((each) => each.kind === 'agent' && active.has(each.id))
-    return one.ids.every((id) => ['done', 'skip'].includes(markOf(nodes[id], summary.live)))
+    return one.ids.every((id) => ['done', 'skip'].includes(markAt(id)))
   }
 }

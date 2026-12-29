@@ -1,0 +1,6 @@
+version = 2
+
+[operations."quote@1"]
+kind = "command"
+description = "Ask the courier for a price"
+argv = ["/bin/echo", "A courier takes 5 EUR"]

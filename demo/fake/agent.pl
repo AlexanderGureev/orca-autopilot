@@ -179,6 +179,29 @@ if ($step eq 'draft') {
     rest(4);
 }
 
+if ($step eq 'fix') {
+    my ($words) = lc($q->{inputs}{ticket}) =~ /^the (\w+(?: \w+)?)/;
+    my $name = ($words // 'ticket') =~ tr/ /-/r;
+    say_line('Looking for the cause.');
+    use_tool('Read', 'src/orders.txt');
+    rest(5);
+    put("src/fix-$name.txt", "Fixed: $q->{inputs}{ticket}\n");
+    use_tool('Edit', "src/fix-$name.txt");
+    reply({status => 'completed', outputs => {}, message => 'Fixed, the checks pass.'});
+}
+
+if ($step eq 'letter') {
+    my $in = $q->{inputs};
+    say_line('Reading the brief.');
+    rest(4);
+    say_line('Writing the letter.');
+    rest(4);
+    my $hello = $in->{tone} eq 'formal' ? 'Dear customers,' : 'Hi there,';
+    my $who = $in->{subscribers} ? 'As a subscriber, you' : 'You';
+    reply({status => 'completed', message => 'The letter is ready.',
+           outputs => {text => "$hello\n\n$in->{topic}\n\n$who get **$in->{discount}%** off this week.\n\nYour shop"}});
+}
+
 if ($step eq 'architecture' || $step eq 'review') {
     my $late = -f 'src/date-filter.txt' && $step eq 'review' && !$q->{previousOutputs};
     say_line($step eq 'review' ? 'Going through the scenarios of the spec.' : 'Checking the module boundaries.');

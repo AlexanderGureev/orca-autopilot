@@ -2,7 +2,7 @@
 import type { Board, Calm, Mark, Need, Take, Work } from './protocol.ts'
 import { current, own, type Project, type Run } from './runs.ts'
 import type { Story } from './story.ts'
-import { phase, progress, taskName, tasks, taskTitle } from './view.ts'
+import { phase, progress, questions, taskName, tasks, taskTitle } from './view.ts'
 
 export interface Place {
   project: Project
@@ -37,15 +37,17 @@ export function places(projects: Iterable<Project>): Place[] {
 /** `done` holds what the person has settled already: a summary may still name it for a moment. */
 export function wants({ run: { id, row, summary } }: Place, done: Set<string>, starting: boolean): Want[] {
   if (row.closed || !summary) return []
-  if (summary.counts.requests) {
-    return summary.attention.filter((one: any) => one.requestId && !done.has(one.requestId)).map((one: any): Want =>
+  const open = questions(summary)
+  if (open.length) {
+    return open.filter((one: any) => !done.has(one.requestId)).map((one: any): Want =>
       ({ key: one.requestId, node: one.nodeId, job: one.jobId, attempt: one.attemptId, request: one.requestId }))
   }
   // A driver on its way takes care of the rest.
   if (starting) return []
   const failed = summary.attention.find((one: any) => one.kind === 'failed')
   const want: Want | undefined = failed ? { key: `${id} ${failed.attemptId ?? failed.nodeId}`, node: failed.nodeId, job: failed.jobId, attempt: failed.attemptId }
-    : phase(summary) === 'stopped' ? { key: `${id} ${summary.cursor}`, stopped: true } : undefined
+    // What the person has stopped waits for them quietly, like a pause.
+    : phase(summary) === 'stopped' && summary.mode !== 'stopped' ? { key: `${id} ${summary.cursor}`, stopped: true } : undefined
   return want && !done.has(want.key) ? [want] : []
 }
 
@@ -58,7 +60,7 @@ export function need(place: Place, want: Want, said: { kind: string; text: strin
   const attempt = want.attempt ? story.attempts.get(want.attempt) : undefined
   const { ready, total } = progress(summary)
   return {
-    ...names(place), key: want.key, kind: want.request ? (said.kind === 'approval' ? 'approval' : 'question') : want.stopped ? 'stopped' : 'failure',
+    ...names(place), key: want.key, kind: want.request ? (said.kind === 'approval' || said.kind === 'retry' ? said.kind : 'question') : want.stopped ? 'stopped' : 'failure',
     task: job ? taskName(job) : '', step: String(want.node ?? '').replace(`${want.job}/`, ''), text: said.text, ready, total, since: attempt?.end ?? attempt?.start
   }
 }

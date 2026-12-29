@@ -5,9 +5,9 @@ import { ApError } from './ap.ts'
 import { exec, orcaCli } from './cli.ts'
 import type { Result } from './protocol.ts'
 import { type Project, type Run, short } from './runs.ts'
-import { type Document, resultName, versionName } from './view.ts'
+import { canTake, type Document, resultName, versionName } from './view.ts'
 
-const git = (cwd: string, ...args: string[]) => exec('git', args, { cwd }).then((reply) => reply.stdout.trim())
+const git = (cwd: string, ...args: string[]) => exec('git', args, { cwd }).then((reply) => reply.toString().trim())
 const contains = (cwd: string, sha: string, ref: string) =>
   git(cwd, 'merge-base', '--is-ancestor', sha, ref).then(() => true, () => false)
 
@@ -38,15 +38,15 @@ export async function isMerged(project: Project, run: Run, at: Tips): Promise<bo
 }
 
 export async function obstacle(project: Project, run: Run, at: Tips): Promise<Result['obstacle']> {
-  const { resultSha, sourceBranch, complete } = run.summary.gitResult
-  if (!complete) return 'partial'
+  const { resultSha, sourceBranch, complete, partial } = run.summary.gitResult
+  if (!complete && !partial) return 'partial'
   if (short(sourceBranch) !== project.branch) return 'branch'
   return (await contains(project.path, at.get('HEAD') ?? 'HEAD', resultSha)) ? undefined : 'diverged'
 }
 
 export async function merge(project: Project, run: Run): Promise<void> {
-  const { resultSha, sourceBranch, complete } = run.summary.gitResult
-  if (!complete) throw new ApError('partial', 'The result is not complete')
+  const { resultSha, sourceBranch } = run.summary.gitResult
+  if (!canTake(run.summary)) throw new ApError('partial', 'The result is not complete')
   if ((await git(project.path, 'symbolic-ref', 'HEAD')) !== sourceBranch) {
     throw new ApError('branch', short(sourceBranch))
   }
@@ -167,6 +167,6 @@ export async function readFile(path: string, from: number): Promise<{ data: stri
 
 /** The same for a document that only Git has. */
 export async function readObject(project: Project, sha: string, from: number): Promise<{ data: string; size: number }> {
-  const { stdout } = await exec('git', ['cat-file', 'blob', sha], { cwd: project.path, encoding: 'buffer', maxBuffer: BIG })
-  return { data: stdout.subarray(from, from + PIECE).toString('base64'), size: stdout.length }
+  const text = await exec('git', ['cat-file', 'blob', sha], { cwd: project.path, maxBuffer: BIG })
+  return { data: text.subarray(from, from + PIECE).toString('base64'), size: text.length }
 }

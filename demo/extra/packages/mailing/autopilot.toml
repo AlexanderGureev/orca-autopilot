@@ -1,0 +1,6 @@
+version = 2
+
+[operations."send@1"]
+kind = "command"
+description = "Send a letter to customers"
+argv = ["/bin/echo", "The letter is sent"]

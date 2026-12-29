@@ -1,0 +1,6 @@
+version = 2
+
+[operations."sales@1"]
+kind = "command"
+description = "Count the orders of the week"
+argv = ["/bin/echo", "42 orders this week"]

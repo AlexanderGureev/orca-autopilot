@@ -1,13 +1,16 @@
 // Draws the view the worker sends. Autopilot decides what is possible; the panel only offers it.
-import type { Act, Agents, Board, Calm, Choice, Crew, Entry, Hand, Item, Kind, Mark, Need, Output, Part, Post, Question, Row, Run, Session, StepRow, Take, Task, Tuning, View, Work } from './protocol.ts'
+import type { Act, Agents, Board, Calm, Choice, Crew, Entry, Field, Flow, Hand, Item, Kind, Mark, Need, Output, Package, Packages, Part, Post, Question, Row, Run, Session, StepRow, Take, Task, Tuning, View, Work } from './protocol.ts'
 import { esc, firstLine, folded } from './markdown.ts'
 import { logo } from './logo.ts'
 import { agentMark } from './marks.ts'
 import { scene } from './scene.ts'
+import { glide, range, sorting } from './sort.ts'
 import { clock, language, speak } from './text.ts'
 
-type Mode = { name: 'run' | 'runs' | 'ask' | 'session' | 'settings' | 'crew' | 'board' }
-  | { name: 'add'; items?: Item[]; picked: Set<string>; added?: string[] }
+type Mode = { name: 'run' | 'runs' | 'ask' | 'session' | 'settings' | 'crew' | 'packages' | 'board' }
+  | { name: 'add'; items?: Item[]; sources?: string[]; source?: string; picked: Set<string>; added?: string[] }
+  /** The workflows of the project, one of them, and its steps once its inputs are checked. */
+  | { name: 'flow'; flows?: Flow[]; open?: Flow; steps?: StepRow[] }
   | { name: 'file'; file: string; back: Mode; bytes?: Uint8Array<ArrayBuffer>; text?: string }
 
 let locale = orca.locale
@@ -21,19 +24,31 @@ let agents: Agents = { list: [] }
 let tuning: Tuning | undefined
 let choosing = false
 let crew: Crew | undefined
+let packages: Packages | undefined
+/** The source the person took tasks from the last time, by project. */
+const taken = new Map<string, string>()
 /** The operation whose agents are unfolded, and the place on screen they were asked for. */
 let picking: { operation: string; at: string } | undefined
 /** What each program of the crew can run on, once Orca has told. */
 const models = new Map<string, Tuning['models']>()
-let confirming: '' | 'merge' | 'again' = ''
+let confirming: '' | 'merge' | 'again' | 'stop' | 'abort' = ''
+/** The rest of what can be done with a run, unfolded above the buttons. */
+let menu = false
 let copied = false
 /** The groups of a foreach the person has unfolded. */
 const wide = new Set<string>()
 /** The quiet projects of the board are unfolded. */
 let calm = false
+/** The order the person has given to the tasks, until the queue of Autopilot has it too. */
+let order: string[] | undefined
+/** The task whose removal is one press away, and the one that is on its way out. */
+let dropping = ''
+let leaving = ''
 let pending = ''
 let note = ''
 const drafts = new Map<string, string>()
+/** What the person has entered for a workflow. It stays until the panel is closed. */
+const answers = new Map<string, Record<string, string>>()
 
 const $ = (id: string) => document.getElementById(id)!
 
@@ -47,6 +62,7 @@ const glyphs = {
   copy: '<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="4.7" y="4.7" width="7.3" height="7.3" rx="1.6"/><path d="M9.3 2.6A1.6 1.6 0 0 0 7.9 2H3.6A1.6 1.6 0 0 0 2 3.6v4.3c0 .6.3 1.1.7 1.4"/></g>',
   tick: '<path d="m2.5 7.5 3 3 6-7" fill="none" stroke="var(--good)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
   chat: '<path d="M2 4a1.8 1.8 0 0 1 1.8-1.8h6.4A1.8 1.8 0 0 1 12 4v3.8a1.8 1.8 0 0 1-1.8 1.8H6.6l-2.8 2.2V9.6A1.8 1.8 0 0 1 2 7.8z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>',
+  more: '<circle cx="2.8" cy="7" r="1.25"/><circle cx="7" cy="7" r="1.25"/><circle cx="11.2" cy="7" r="1.25"/>',
   file: '<path d="M3.2 1.9h4.6l3 3v7.2H3.2zM7.6 2v3.1h3.1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>',
   program: '<path d="m2.6 4 3 3-3 3M7.4 10.2h4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>',
   owner: '<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="4.4" r="2.3"/><path d="M2.6 12c.3-2.4 2-3.7 4.4-3.7s4.1 1.3 4.4 3.7"/></g>'
@@ -78,8 +94,8 @@ function tourRow(): string {
   return `<div class="back"><button type="button" data-act="board">${words.board}</button>${at && of > 1 ? `<span>${words.partsOf(at, of)}</span>` : ''}${
     view.away ? `<button type="button" data-act="visit">${words.openProject}</button>` : ''}</div>`
 }
-const button = (act: string, label: string, main = false, off = false) =>
-  `<button type="button" class="button${main ? ' main' : ''}" data-act="${act}"${off || pending ? ' disabled' : ''}>${esc(label)}</button>`
+const button = (act: string, label: string, main: boolean | 'danger' = false, off = false) =>
+  `<button type="button" class="button${main ? ' main' : ''}${main === 'danger' ? ' danger' : ''}" data-act="${act}"${off || pending ? ' disabled' : ''}>${esc(label)}</button>`
 /** A page of the guide of Autopilot, in the browser. */
 const guide = ([label, url]: string[], main = false) =>
   `<button type="button" class="button${main ? ' main' : ''}" data-link="${url}">${label}</button>`
@@ -95,6 +111,10 @@ function short(task: string): string {
 
 const changes = ({ files, added, removed }: { files: number; added: number; removed: number }) =>
   `${words.files(files)} <span class="plus">+${added}</span> −${removed}`
+
+/** A few names in a sentence. */
+const some = (names: string[]) => words.andMore(names.slice(0, 4), Math.max(0, names.length - 4))
+const plainStep = (kind: Kind, name: string) => (kind === 'merge' || kind === 'commit' ? words[kind === 'merge' ? 'merging' : 'commit'] : name)
 
 /** Who works: an agent by its mark, a program, or the person. */
 function worker(kind: Kind, who: string, alias = who): string {
@@ -129,9 +149,37 @@ function tuningRows(): string {
 
 function settings(): string {
   const languages = [['auto', words.asInOrca], ['en', 'English'], ['ru', 'Русский']]
-  return `<p class="group">${words.language}</p><div class="agents">${languages.map(([id, name]) =>
+  // Most projects have no packages, and then there is nothing to say about them.
+  const own = packages && (packages.list.length || packages.unsynced)
+    ? `<button type="button" class="item row" data-act="packages"><span class="name">${words.packages}</span><span class="at">${packages.unsynced ? words.packageChange.added : packages.list.length}</span></button>` : ''
+  return `${own}<p class="group">${words.language}</p><div class="agents">${languages.map(([id, name]) =>
       `<button type="button" data-language="${id}" aria-pressed="${id === saved}"><span>${name}</span></button>`).join('')}</div>
     ${agents.list.length ? `<p class="group">${words.agent}</p><div class="agents">${agentRows()}</div>${tuningRows()}<p class="group">${words.agentNote}</p>` : ''}`
+}
+
+// ---- packages
+
+function packageRow({ name, version, pinned, change, next }: Package): string {
+  const about = change === 'updated' ? '' : change ? words.packageChange[change] : pinned ? words.pinned : ''
+  return `<div class="package"${pinned ? ` title="${words.pinnedHint}"` : ''}><span class="name">${esc(name)}</span>${about && `<span class="quiet">${about}</span>`}<span class="version">${
+    esc(version)}${next ? `<span class="then">→</span><b>${esc(next)}</b>` : ''}</span></div>`
+}
+
+function packageRows(): string {
+  if (!packages) return blank([words.loading, ''])
+  const { list, unsynced, checked, changed, dirty, queue } = packages
+  if (unsynced && !checked) return blank(words.notSynced)
+  if (!list.length) return blank(words.noPackages)
+  const facts = [checked && !changed && words.upToDate, changed && queue && words.queueKeeps, dirty && words.commitThem]
+  return list.map(packageRow).join('') + facts.filter(Boolean).map((one) => `<p class="group">${one}</p>`).join('')
+}
+
+function packageFoot(): string {
+  if (!packages) return ''
+  if (pending === 'packages-update') return button('packages-update', words.updating, true)
+  if (packages.unsynced && !packages.checked) return button('packages-update', words.installAll, true)
+  if (packages.changed) return button('packages-update', words.updateAll, true)
+  return button('packages-check', pending === 'packages-check' ? words.checking : words.checkUpdates, !packages.checked)
 }
 
 // One button starts the chosen agent, the other opens the choice right under it.
@@ -203,8 +251,10 @@ const copyButton = () => icon('copy', copied ? 'tick' : 'copy', copied ? words.c
 
 function head(): string {
   if (mode.name === 'file') return `<div class="title">${icon('leave', 'back', words.toQueue)}<h1>${esc(mode.file)}</h1></div>`
+  if (mode.name === 'packages') return `<div class="title">${icon('settings', 'back', words.settings)}<h1>${words.packages}</h1></div>`
   if (mode.name === 'settings' || mode.name === 'crew') return `<div class="title">${icon('leave', 'back', words.toQueue)}<h1>${words[mode.name]}</h1></div>`
   if (mode.name === 'board' && view?.board) return boardHead(view.board)
+  if (mode.name === 'flow') return `<div class="title">${icon('flow-back', 'back', words.back)}<h1>${esc(mode.open?.name ?? words.flows)}</h1></div>`
   if (!view) return ''
   if (view.kind === 'none') return `<div class="title">${logo}<h1>Autopilot</h1><span class="branch"></span>${icon('settings', 'settings', words.settings)}</div>`
   if (mode.name === 'runs') {
@@ -232,13 +282,13 @@ function head(): string {
 
   const parts = run.direct
     ? run.open?.steps.map((step) => step.mark) ?? Array.from({ length: run.total }, (_, i) => (i < run.ready ? 'done' : 'wait'))
-    : run.tasks.map((task) => task.mark)
+    : inOrder(run).map((task) => task.mark)
   const ready = run.phase === 'done' ? (run.direct ? words.finished : words.allDone)
     : (run.direct ? words.steps : words.done)(run.ready, run.total)
   const ticking = run.phase === 'running' && run.since
   const spent = ticking ? words.span(Date.now() - run.since!) : run.durationMs ? words.span(run.durationMs) : ''
   return `${title}
-    <div class="totals"><span>${ready}</span><span${ticking ? ` data-total="${run.since}"` : ''}>${words.phase[run.phase] || spent}</span></div>
+    <div class="totals"><span>${ready}</span><span${ticking ? ` data-total="${run.since}"` : ''}>${run.phase === 'stopped' && run.question ? words.asks : words.phase[run.phase] || spent}</span></div>
     <div class="segments${parts.length > 24 ? ' many' : ''}" aria-hidden="true">${parts.map((part) => `<i class="${part}"></i>`).join('')}</div>`
 }
 
@@ -261,7 +311,9 @@ function card(): string {
   if (mode.name !== 'run') return ''
   const elsewhere = view?.elsewhere && !view.tour
     ? `<button type="button" class="task alert" data-act="board">${mark('ask')}<span class="name">${words.elsewhere}</span><span class="state hot">${view.elsewhere}</span></button>` : ''
-  return elsewhere + alerts() + refusal() + about(view?.run)
+  // It changes nothing now, so it takes one quiet line until the person wants to know more.
+  const outdated = view?.outdated ? `<details class="outdated" data-key="outdated"><summary>${words.settingsChanged}</summary><p>${words.settingsKept}</p></details>` : ''
+  return elsewhere + alerts() + refusal() + about(view?.run) + outdated
 }
 
 // ---- all projects
@@ -284,7 +336,7 @@ function boardRows({ needs, works, takes, calm: quiet }: Board): string {
   const item = (project: string, kind: Mark, key: string | undefined, body: string) =>
     `<button type="button" class="item${key ? ' need' : ''}" data-visit="${esc(project)}"${key ? ` data-need="${esc(key)}"` : ''}>${mark(kind)}${body}</button>`
   const needRow = (one: Need) => {
-    const about = one.kind === 'approval' && !one.text ? words.accept : one.kind === 'stopped' ? words.haltedAt(one.ready, one.total)
+    const about = one.kind === 'retry' ? words.cutOne(one.step) : one.kind === 'approval' && !one.text ? words.accept : one.kind === 'stopped' ? words.haltedAt(one.ready, one.total)
       : one.kind === 'failure' ? `${words.stepFailed(one.step)}. ${firstLine(one.text)}` : one.text || words.asks
     return item(one.project, /^(failure|stopped)$/.test(one.kind) ? 'fail' : 'ask', one.key, `${spot(one)}<span class="at">${waited(one.since)}</span><span class="sub gist">${esc(about)}</span>`)
   }
@@ -307,7 +359,7 @@ function calmState({ problem, phase, ready, total, merged, at }: Calm): string {
   if (problem) return words.broken
   if (!phase || !total) return words.noTasks
   if (phase === 'queued') return words.phase.queued
-  if (phase === 'paused') return `${words.phase.paused}, ${words.partsOf(ready!, total)}`
+  if (phase === 'paused' || phase === 'stopping' || phase === 'stopped') return `${words.phase[phase]}, ${words.partsOf(ready!, total)}`
   return [phase === 'cancelled' ? words.phase.cancelled : merged ? words.inMain : words.finished, at && words.when(at, locale)].filter(Boolean).join(' · ')
 }
 
@@ -336,8 +388,8 @@ const driver = (act: string, label: string, main = false) =>
 function about(run: Run | undefined): string {
   if (!run) return ''
   if (run.question) {
-    const { task, text, criteria } = run.question
-    const gist = criteria ? words.accept : firstLine(text)
+    const { task, text, criteria, retry } = run.question
+    const gist = retry ? words.cutOne(retry) : criteria ? words.accept : firstLine(text)
     return `<button type="button" class="task alert" data-act="ask">${mark('ask')}<span class="name">${esc(short(task))}<small class="gist">${esc(gist)}</small></span></button>`
   }
   if (run.failure && run.phase !== 'done' && run.phase !== 'cancelled') {
@@ -348,6 +400,10 @@ function about(run: Run | undefined): string {
         operation && isPicking(operation, 'card') ? chooser(operation) : ''}`
     return `<section class="card fail"><h2>${esc(words.stepFailed(step))}</h2><p class="quiet">${esc(short(task))}</p>${
       reason && folded(reason, 'reason', words.readMore, 240)}${actions}</section>`
+  }
+  if (run.cut) {
+    const steps = run.cut.map(({ task, step }) => [short(task), step].filter(Boolean).join(' '))
+    return `<section class="card"><h2>${esc(capital(words.phase.stopped))}</h2><p class="quiet">${esc(words.wasCut(some(steps)))}</p><div class="actions">${driver('resume', words.resume, true)}</div></section>`
   }
   if (run.phase === 'queued') return `<div class="go">${driver('start', words.start, true)}</div>`
   if (run.phase === 'stopped') return `<div class="go">${driver('resume', words.resume, true)}</div>`
@@ -360,26 +416,28 @@ function about(run: Run | undefined): string {
       return `<section class="merged"><p>${mark('done')}<span>${esc(words.merged(branch))}</span><span class="size">${changes(run.result)}</span></p>${tidy}</section>`
     }
     const actions = confirming === 'merge'
-      ? `<p class="quiet">${esc(words.confirmMerge(branch))}</p><div class="actions">${button('merge-now', words.yesMerge, true)}${button('cancel', words.cancel)}</div>`
+      ? `<p class="quiet">${esc(complete ? words.confirmMerge(branch) : words.confirmPart(branch))}</p><div class="actions">${button('merge-now', words.yesMerge, true)}${button('cancel', words.cancel)}</div>`
       : `<div class="actions">${button('review', words.review, true)}${obstacle ? '' : button('merge', words.merge(branch))}</div>${
         obstacle === 'branch' || obstacle === 'diverged'
           ? `<p class="quiet">${esc(obstacle === 'branch' ? words.otherBranch(branch) : words.errors.diverged)}</p>` : ''}`
-    return `<section class="card"><h2>${esc(complete ? words.checked : words.partial)}</h2>
+    return `<section class="card"><h2>${esc(complete ? words.checked : obstacle === 'partial' ? words.partial : words.partDone)}</h2>
       <p>${changes(run.result)}</p>${actions}</section>`
   }
   return ''
 }
 
+const capital = (text: string) => text[0]!.toUpperCase() + text.slice(1)
+
 function askText(ask: Question): string {
-  const { criteria, subject = [], candidate } = ask
+  const { criteria, subject = [], candidate, retry } = ask
   const section = (title: string, body: string) => `<section class="outcome"><h3>${title}</h3>${body}</section>`
   // Without the spec at hand the words of Autopilot name the criteria and the commands to read them.
   const accepts = criteria && subject.length > 0
-  return `${accepts ? `<div class="md"><p>${words.accept}</p></div>${section(words.toCheck, criteria.text
+  return `${retry ? `<div class="md"><p>${esc(words.cutOne(retry))}</p><p>${words.cutWhy}</p></div>` : accepts ? `<div class="md"><p>${words.accept}</p></div>${section(words.toCheck, criteria.text
       ? folded(criteria.text, 'criteria', words.readMore, 1_500) : `<p>${words.inSpec(criteria.numbers)}</p>`)}`
       : folded(ask.text, ask.id, words.readMore, 500)}
     ${candidate ? `<p class="quiet">${words.version} ${esc(candidate.version)} · ${changes(candidate)}</p><div class="actions">${button('look', words.look)}</div>` : ''}
-    ${subject.length ? section(accepts ? words.documents : words.subject, subject.map((one) => outputRows([one], 'subject-')).join('')) : ''}
+    ${subject.length && !retry ? section(accepts ? words.documents : words.subject, subject.map((one) => outputRows([one], 'subject-')).join('')) : ''}
     ${ask.details ? `<details data-key="exact"><summary>${words.details}</summary><pre>${esc(ask.details)}</pre></details>` : ''}`
 }
 
@@ -387,7 +445,7 @@ function askFoot(run: Run): string {
   const ask = run.question!
   const more = run.moreQuestions ? `<p class="quiet">${words.more(run.moreQuestions)}</p>` : ''
   return ask.kind === 'approval'
-    ? `${more}<div class="actions">${button('approve', words.approve, true)}${button('reject', words.reject)}${agentButton(words.discuss)}${copyButton()}</div>`
+    ? `${more}<div class="actions">${button('approve', ask.retry ? words.again : words.approve, true)}${button('reject', ask.retry ? words.notAgain : words.reject)}${agentButton(words.discuss)}${copyButton()}</div>`
     : `${more}<textarea data-draft="${esc(ask.id)}" aria-label="${words.yourAnswer}" placeholder="${words.yourAnswer}"></textarea>
       <div class="actions">${button('answer', run.live ? words.answer : words.answerAndGo, true)}${agentButton(words.discuss)}${copyButton()}</div>`
 }
@@ -492,15 +550,145 @@ function taskRows(run: Run): string {
       : `<span class="state">${task.after.length ? esc(words.after(task.after.map(short))) : time(task)}</span>`
   const now = ({ kind, name, who, more }: NonNullable<Task['now']>) =>
     `<small class="now">${stepName(kind, name)}${worker(kind, who)}${more ? `<span>${words.moreNow(more)}</span>` : ''}</small>`
-  const rows = run.tasks.map((task) => {
+  const rows = inOrder(run).map((task) => {
     const open = run.open?.task === task.id ? run.open : undefined
-    return `<button type="button" class="task" data-task="${esc(task.id)}" aria-expanded="${!!open}">${mark(task.mark)}<span class="key" title="${esc(task.key)}">${esc(short(task.key))}</span><span class="name${open || task.now ? ' long' : ''}">${esc(task.name)}${
+    const kind = `slot${task.free ? ' free' : ''}${dropping === task.id ? ' asks' : ''}${leaving === task.id ? ' leaving' : ''}`
+    return `<div class="${kind}" data-slot="${esc(task.id)}"><button type="button" class="task" data-task="${esc(task.id)}" aria-expanded="${!!open}"${
+      task.free ? ' aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Delete"' : ''}>${mark(task.mark)}${task.free ? grip() : ''}<span class="key" title="${esc(task.key)}">${esc(short(task.key))}</span><span class="name${open || task.now ? ' long' : ''}">${esc(task.name)}${
       task.now && !open ? now(task.now) : ''}</span>${open || task.now ? '' : `<span class="crew">${
-      task.agents.map((who) => `<span title="${esc(who)}">${agentMark(who)}</span>`).join('')}</span>`}${state(task)}</button>${
+      task.agents.map((who) => `<span title="${esc(who)}">${agentMark(who)}</span>`).join('')}</span>`}${state(task)}</button>${dropButton(task)}${
       open?.outputs.length ? `<section class="outcome"><h3>${words.outcome}</h3>${outputRows(open.outputs, 'out-')}</section>` : ''}${
-      open?.steps.length ? stepRows(open.steps, !!run.question) : ''}`
+      open?.steps.length ? stepRows(open.steps, !!run.question) : ''}</div>`
   }).join('')
   return `<div class="queue${run.tasks.some((task) => task.key) ? '' : ' plain'}">${rows}</div>`
+}
+
+// ---- the place of a task that has not started
+
+const inOrder = (run: Run): Task[] => !order ? run.tasks : run.tasks.toSorted((a, b) => order!.indexOf(a.id) - order!.indexOf(b.id))
+
+/** Under the pointer it takes the place of the mark. */
+const grip = () => `<span class="grip" title="${words.dragHint}"><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">${
+  [3.4, 7, 10.6].map((y) => `<circle cx="5" cy="${y}" r="1.1"/><circle cx="9" cy="${y}" r="1.1"/>`).join('')}</svg></span>`
+
+/** The first press asks, so a slip of the hand removes nothing. */
+function dropButton({ id, key, name, free }: Task): string {
+  if (!free) return ''
+  const held = free.holds.length ? words.held(free.holds.map(short)) : ''
+  if (dropping === id && held) return `<span class="drop held" role="status">${esc(held)}</span>`
+  if (dropping === id) return `<button type="button" class="drop yes" data-drop="${esc(id)}">${words.yesDrop}</button>`
+  return `<button type="button" class="drop" data-drop="${esc(id)}" tabindex="-1" aria-label="${esc(`${words.drop}: ${key} ${name}`)}" title="${esc(held ? `${words.noDrop}: ${held}` : words.drop)}"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button>`
+}
+
+let moves: Promise<void> = Promise.resolve()
+/** Puts a task in its new place at once and tells Autopilot. The next move does not wait for that. */
+function place(id: string, to: number): void {
+  const ids = inOrder(view!.run!).map((one) => one.id)
+  if (ids[to] === id) return draw()
+  const next = ids.filter((one) => one !== id)
+  next.splice(to, 0, id)
+  const input = { ...shown(), id, ...(next[to + 1] && { before: next[to + 1]! }) }
+  order = next
+  note = ''
+  draw()
+  moves = moves.then(async () => {
+    const reply = await request('queue.move', input, slow).catch((error) => ({ ok: false as const, code: 'failed', message: error.message }))
+    if (reply.ok) {
+      // Somebody else may have changed the order too, and then the queue is right.
+      setTimeout(() => {
+        if (order !== next) return
+        order = undefined
+        draw()
+      }, 1_500)
+      return
+    }
+    note = explain(reply)
+    order = undefined
+    draw()
+  })
+}
+
+async function drop(id: string): Promise<void> {
+  if (dropping !== id) {
+    dropping = id
+    return draw()
+  }
+  dropping = ''
+  leaving = id
+  if (!(await ask('drop', () => request('queue.remove', { ...shown(), id }, slow)))) leaving = ''
+  draw()
+}
+
+/** The same without a mouse. */
+function arrangeByKey(event: KeyboardEvent, row: HTMLElement): void {
+  const slot = row.closest<HTMLElement>('.slot.free')
+  if (!slot || !row.matches('.task')) return
+  const id = slot.dataset.slot!
+  if (event.key === 'Delete' || event.key === 'Backspace') {
+    dropping = id
+    draw()
+    document.querySelector<HTMLElement>(`button[data-drop="${CSS.escape(id)}"]`)?.focus()
+  } else if (event.altKey && /^Arrow(Up|Down)$/.test(event.key)) {
+    const slots = [...slot.parentElement!.children]
+    const { first, last } = range(slots)
+    const to = slots.indexOf(slot) + (event.key === 'ArrowUp' ? -1 : 1)
+    if (to >= first && to <= last) glide($('list'), () => place(id, to))
+  } else return
+  event.preventDefault()
+}
+
+// ---- workflows beside the queue
+
+/** Two projects may have workflows of one name, and the fields may change while the panel is open. */
+const formOf = (flow: Flow) => JSON.stringify([view!.id, flow.name, flow.fields])
+const given = (flow: Flow): Record<string, string> => {
+  const known = answers.get(formOf(flow))
+  if (known) return known
+  const fresh = Object.fromEntries(flow.fields.map(({ name, kind, options }) => [name, kind === 'flag' ? 'false' : kind === 'choice' ? options![0]! : '']))
+  answers.set(formOf(flow), fresh)
+  return fresh
+}
+const isFilled = (flow: Flow) => flow.fields.every(({ name, optional }) => optional || given(flow)[name]!.trim())
+
+function fieldRow({ name, kind, about, options, optional, min, max }: Field): string {
+  const label = esc(about ?? name)
+  const id = `data-field="${esc(name)}"`
+  if (kind === 'flag') return `<label class="field flag"><input type="checkbox" ${id}><span>${label}</span></label>`
+  const hint = kind === 'file' ? words.filePath : kind === 'list' ? words.eachLine
+    : min !== undefined || max !== undefined ? words.range(min, max) : optional ? words.mayBeEmpty : ''
+  const input = kind === 'choice' ? `<select ${id}>${options!.map((one) => `<option>${esc(one)}</option>`).join('')}</select>`
+    : kind === 'number' ? `<input type="number" step="any" ${id}>`
+    : kind === 'file' ? `<input type="text" spellcheck="false" ${id}>` : `<textarea rows="1" ${id}></textarea>`
+  return `<label class="field"><span>${label}${hint && `<small>${hint}</small>`}</span>${input}</label>`
+}
+
+function givenRow({ name, kind, about }: Field, value: string): string {
+  const text = kind === 'flag' ? (value === 'true' ? words.yes : words.no) : value.trim() || words.nothingGiven
+  return `<dt>${esc(about ?? name)}</dt><dd>${esc(text)}</dd>`
+}
+
+function flowText({ flows, open, steps }: Extract<Mode, { name: 'flow' }>): string {
+  if (!flows) return blank([words.loading, ''])
+  if (!open) {
+    return flows.length ? flows.map((one) =>
+      `<button type="button" class="item flow" data-flow="${esc(one.name)}"><span class="name">${esc(one.name)}</span>${one.about ? `<span class="sub">${esc(one.about)}</span>` : ''}</button>`).join('')
+      : blank(words.noFlows)
+  }
+  const about = open.about ? `<p class="about">${esc(open.about)}</p>` : ''
+  if (open.command) return `${about}<p class="about quiet">${words.inTerminal}</p><pre class="shell">${esc(open.command)}</pre>`
+  if (steps) {
+    const values = given(open)
+    return `${about}${open.fields.length ? `<dl class="given">${open.fields.map((one) => givenRow(one, values[one.name]!)).join('')}</dl>` : ''}
+      <p class="group">${words.flowSteps}</p>${stepRows(steps, false)}`
+  }
+  return open.fields.length ? `${about}<div class="fields">${open.fields.map(fieldRow).join('')}</div>` : blank([words.loading, ''])
+}
+
+function flowFoot({ open, steps }: Extract<Mode, { name: 'flow' }>): string {
+  if (!open) return ''
+  if (open.command) return button('flow-copy', copied ? words.copied : words.copyCommand, true)
+  if (steps) return button('flow-start', pending === 'flow-start' ? words.starting : words.launch, true) + (open.fields.length ? button('flow-back', words.change) : '')
+  return open.fields.length ? button('flow-next', words.next, true, !isFilled(open)) : ''
 }
 
 function fileText(state: Extract<Mode, { name: 'file' }>): string {
@@ -530,19 +718,24 @@ function picker(state: Extract<Mode, { name: 'add' }>): string {
     return `<p class="group">${words.willAdd}</p>${state.added.map((name) => `<div class="pick"><span class="name">${esc(name)}</span></div>`).join('')}
       ${view?.run?.live ? `<p class="group">${words.willStart}</p>` : ''}`
   }
-  if (!state.items.length) return blank([words.nothing, ''])
-  return `<p class="group">${words.choose}</p>${state.items.map((item) => `<label class="pick"><input type="checkbox" data-pick="${esc(item.key)}"${
-    state.picked.has(item.key) ? ' checked' : ''}${item.problem ? ' disabled' : ''}><span class="key">${esc(item.key)}</span><span class="name">${esc(item.title)}${
+  if (state.sources && !state.sources.length) return blank(words.noSources, button('flows', words.flows))
+  const from = (state.sources?.length ?? 0) > 1 ? `<div class="sources" role="group" aria-label="${words.sources}">${state.sources!.map((one) =>
+    `<button type="button" data-source="${esc(one)}" aria-pressed="${one === state.source}">${esc(one)}</button>`).join('')}</div>` : ''
+  if (!state.items.length) return from + blank([words.nothing, ''])
+  return `${from || `<p class="group">${words.choose}</p>`}${state.items.map((item) => `<label class="pick"><input type="checkbox" data-pick="${esc(item.key)}"${
+    state.picked.has(item.key) ? ' checked' : ''}${item.problem ? ' disabled' : ''}>${item.number ? `<span class="key">${esc(item.number)}</span>` : ''}<span class="name">${esc(item.title)}${
     item.problem || item.references.length ? `<small>${esc(item.problem ?? words.after(item.references))}</small>` : ''}</span></label>`).join('')}`
 }
 
 function list(): string {
   if (mode.name === 'settings') return settings()
   if (mode.name === 'crew') return crewRows()
+  if (mode.name === 'packages') return packageRows()
   if (mode.name === 'file') return fileText(mode)
   if (!view) return blank([words.loading, ''])
   if (mode.name === 'board') return view.board ? boardRows(view.board) : blank([words.loading, ''])
   if (mode.name === 'add') return picker(mode)
+  if (mode.name === 'flow') return flowText(mode)
   if (mode.name === 'ask' && view.run?.question) return askText(view.run.question)
   if (mode.name === 'runs') return view.rows ? runRows(view.rows) : blank([words.loading, ''])
   if (view.kind === 'problem') {
@@ -552,8 +745,37 @@ function list(): string {
   }
   if (view.kind === 'none') return blank(words.noProject, view.projects ? button('board', words.board, true) + guide(words.toSetUp) : guide(words.toSetUp, true))
   if (view.kind === 'reading') return blank([words.loading, ''])
-  if (!view.run) return blank(words.empty, button('add', words.add, true))
+  if (!view.run || isLeft(view)) {
+    // What waits to be taken comes before new tasks.
+    const { result } = view.run ?? {}
+    return blank(words.empty, button('add', words.add, !result || result.merged) + button('flows', words.flows))
+  }
   return taskRows(view.run)
+}
+
+const isOver = (run: Run) => run.phase === 'done' || run.phase === 'cancelled'
+/** The queue was cancelled, and only the card with what it has finished is still of use. */
+const isLeft = ({ run, picked }: View) => run?.phase === 'cancelled' && !picked
+const canStop = (run: Run) => run.live && /^(running|paused)$/.test(run.phase)
+
+function menuRows(run: Run): string {
+  const item = (act: string, label: string, hint: string) => `<button type="button" data-act="${act}"><span>${label}<small>${hint}</small></span></button>`
+  return `<div class="menu" role="group" aria-label="${words.rest}">${item('flows', words.flows, words.flowsHint)}${
+    canStop(run) ? item('stop', words.stop, words.stopHint) : ''}${isOver(run) || run.phase === 'stopping' ? '' : item('abort', words.abort, words.abortHint)}</div>`
+}
+
+/** What follows from a stop or a cancellation, before the person decides. */
+function sure(run: Run): string {
+  const busy = run.tasks.flatMap(({ key, now }) => now ? [short([run.direct ? '' : key, plainStep(now.kind, now.name)].filter(Boolean).join(' '))] : [])
+  if (confirming === 'stop') {
+    const running = run.phase === 'running'
+    return `<div class="sure"><h2>${words.confirmStop}</h2><p>${esc(busy.length ? words.willCut(some(busy)) : words.nothingCut)}${
+      busy.length && running ? ` ${words.pauseHint}` : ''}</p><div class="actions">${button('stop-now', words.stopNow, true)}${
+      busy.length && running ? button('pause', words.pause) : ''}${button('cancel', words.cancel)}</div></div>`
+  }
+  const facts = [words.abortEnds, busy.length && words.abortCuts, !run.direct && run.ready && words.abortKeeps, !run.direct && run.ready < run.total && words.abortFrees(run.ready > 0)]
+  return `<div class="sure"><h2>${words.confirmAbort}</h2><p>${facts.filter(Boolean).join(' ')}</p><div class="actions">${
+    button('abort-now', words.abort, 'danger')}${button('cancel', words.keepRun)}</div></div>`
 }
 
 function foot(): string {
@@ -562,18 +784,22 @@ function foot(): string {
       ? button('add-now', words.confirmAdd, true) + button('add-again', words.cancel)
       : button('add-next', words.next, true, !mode.picked.size) + button('back', words.back)
   }
+  if (mode.name === 'flow') return flowFoot(mode)
   if (mode.name === 'ask' && view?.run?.question) return askFoot(view.run)
   if (mode.name === 'file') return mode.bytes && orca.files ? button('save', words.save) : ''
   if (mode.name === 'settings' || mode.name === 'crew') return ''
+  if (mode.name === 'packages') return packageFoot()
   if (mode.name === 'session') return view?.session ? agentButton(words.askStep) + copyButton() : ''
   if (mode.name === 'runs' || mode.name === 'board') return ''
-  if (!view?.run) return view?.kind === 'empty' ? button('crew', words.crew) : ''
+  if (!view?.run || isLeft(view)) return view?.run || view?.kind === 'empty' ? button('crew', words.crew) : ''
   if (view.picked && /^(done|cancelled)$/.test(view.run.phase)) return button('screen', words.screen) + agentButton(words.discuss) + copyButton()
+  if (confirming === 'stop' || confirming === 'abort') return sure(view.run)
   const agent = agents.list.find((one) => one.id === agents.chosen)
   // A question and a failure bring this button with them.
   const discuss = agent && !view.run.question && !view.run.failure && view.run.phase !== 'queued'
     ? icon('discuss', 'chat', `${words.discuss}: ${agent.name}`) : ''
-  return `${button('screen', words.screen)}${view.picked ? '' : button('add', words.addShort)}${button('crew', words.crew)}<span class="end">${discuss}${copyButton()}</span>`
+  const more = `<button type="button" class="icon" data-act="more" aria-label="${words.rest}" title="${words.rest}" aria-expanded="${menu}"${pending ? ' disabled' : ''}>${glyph('more')}</button>`
+  return `${menu ? menuRows(view.run) : ''}${button('screen', words.screen)}${view.picked ? '' : button('add', words.addShort)}${button('crew', words.crew)}<span class="end">${discuss}${copyButton()}${more}</span>`
 }
 
 // ---- drawing
@@ -642,6 +868,11 @@ function patch(id: string, html: string): void {
   for (const area of root.querySelectorAll<HTMLTextAreaElement>('[data-draft]')) {
     area.value = drafts.get(area.dataset.draft!) ?? ''
   }
+  for (const one of root.querySelectorAll<HTMLInputElement>('[data-field]')) {
+    const value = mode.name === 'flow' && mode.open ? given(mode.open)[one.dataset.field!]! : ''
+    if (one.type === 'checkbox') one.checked = value === 'true'
+    else one.value = value
+  }
   if (!key) return
   const next = root.querySelector<HTMLElement>(`[data-${key[0]}="${CSS.escape(key[1]!)}"]`)
   next?.focus()
@@ -650,7 +881,7 @@ function patch(id: string, html: string): void {
 
 // The rows may wrap, so the rail takes their real positions.
 function rail(): void {
-  const rows = view?.run?.open?.steps
+  const rows = mode.name === 'flow' ? mode.steps : view?.run?.open?.steps
   const box = document.querySelector('.steps')
   if (!rows || !box) return
   const y = [...box.querySelectorAll<HTMLElement>('[data-step]')].map((row) => row.offsetTop + 14)
@@ -749,6 +980,8 @@ function celebrate(): void {
   if (merged) play(document.querySelector('.merged .mark'), pop, 450)
 }
 
+const queue = sorting($('list'), document.querySelector('main')!, place)
+
 let welcomed = false
 function draw(): void {
   document.body.dataset.mode = mode.name
@@ -767,7 +1000,8 @@ function draw(): void {
   patch('head', head())
   patch('card', card())
   if (mode.name === 'session') drawSession(view?.session)
-  else patch('list', list())
+  // The rows stay while one of them is in the hand.
+  else if (!queue.active()) patch('list', list())
   patch('foot', foot())
   if (starts && other) {
     // The light goes on once. Later the factory only shows that it is alive.
@@ -793,16 +1027,29 @@ function tick(): void {
 
 function show(next: View): void {
   if (next.run?.id !== view?.run?.id) confirming = ''
+  // The run may have come to its end while the person was thinking.
+  if ((confirming === 'stop' && !(next.run && canStop(next.run))) || (confirming === 'abort' && (!next.run || isOver(next.run)))) confirming = ''
   // The agents belong to a run, and once it is over to the next ones.
   const other = eraOf(next) !== eraOf(view)
   if (other) [crew, picking] = [undefined, undefined]
   // The list of tasks to add belongs to the project it was read from.
   if (next.id !== view?.id || !!next.board !== !!view?.board) mode = { name: next.board ? 'board' : 'run' }
-  if (mode.name === 'ask' && !next.run?.question) mode = { name: 'run' }
+  if ((mode.name === 'ask' && !next.run?.question) || (mode.name === 'session' && !next.run)) mode = { name: 'run' }
+  arranged(next.run)
   notice(next)
   view = next
   draw()
   if (other && mode.name === 'crew') void readCrew()
+}
+/** What the person is doing with the order has to fit what has become of the queue. */
+function arranged(run: Run | undefined): void {
+  const ids = run?.id === view?.run?.id ? run?.tasks.map((one) => one.id) ?? [] : []
+  if (order && (order.length !== ids.length || order.join() === ids.join() || !ids.every((id) => order!.includes(id)))) order = undefined
+  const waits = (id: string) => ids.includes(id) && !!run!.tasks.find((one) => one.id === id)!.free
+  if (!waits(leaving)) leaving = ''
+  if (!waits(dropping)) dropping = ''
+  const held = document.querySelector<HTMLElement>('.lifted')?.dataset.slot
+  if (held !== undefined && !waits(held)) queue.cancel()
 }
 const eraOf = (one: View | undefined): string => [one?.id, one?.run?.id, /^(done|cancelled)$/.test(one?.run?.phase ?? '')].join()
 
@@ -829,12 +1076,16 @@ async function ask<T>(name: string, work: () => Promise<T | { ok: false; code: s
 
 const request = orca.plugin.request
 const slow = { timeoutMs: 60_000 }
-const shown = () => ({ project: view!.id!, ...(view!.run && { run: view!.run.id }) })
+const shown = () => {
+  const run = view!.run?.id ?? view!.queue
+  return { project: view!.id!, ...(run && { run }) }
+}
 
 async function press(name: string): Promise<void> {
   const question = view?.run?.question
   // Once it is settled, it is on the way no more.
   const tour = !!view?.tour?.at
+  if (name !== 'more') menu = false
   switch (name) {
     case 'answer': {
       const text = drafts.get(question!.id)?.trim()
@@ -852,9 +1103,55 @@ async function press(name: string): Promise<void> {
     case 'calm':
       calm = !calm
       return draw()
-    case 'pause': return void (await ask(name, () => request('run.pause', shown())))
-    case 'resume':
-      if (await ask(name, () => request('run.continue', shown()))) await onward(tour)
+    case 'more':
+      menu = !menu
+      return draw()
+    case 'pause':
+      confirming = ''
+      return void (await ask(name, () => request('run.pause', shown())))
+    case 'resume': {
+      const again = view!.run!.cut?.map((one) => one.request)
+      if (await ask(name, () => request('run.continue', { ...shown(), ...(again && { again }) }))) await onward(tour)
+      return
+    }
+    case 'stop':
+    case 'abort':
+      confirming = name
+      return draw()
+    case 'stop-now':
+    case 'abort-now':
+      // An agent may need a moment to let go.
+      await ask(name, () => request(name === 'stop-now' ? 'run.stop' : 'run.cancel', shown(), slow))
+      confirming = ''
+      return draw()
+    case 'flows': {
+      const state: Extract<Mode, { name: 'flow' }> = { name: 'flow' }
+      mode = state
+      const reply = await ask(name, () => request('flows.list', { project: view!.id! }, slow))
+      if (reply && 'flows' in reply) state.flows = reply.flows
+      else if (mode === state) mode = { name: 'run' }
+      return draw()
+    }
+    case 'flow-next': return planFlow()
+    case 'flow-start': {
+      if (mode.name !== 'flow') return
+      const { open } = mode
+      const input = { project: view!.id!, name: open!.name, values: given(open!) }
+      if (!(await ask(name, () => request('flow.start', input, slow)))) return
+      answers.delete(formOf(open!))
+      mode = { name: 'run' }
+      draw()
+      return document.querySelector('main')!.scrollTo(0, 0)
+    }
+    case 'flow-back':
+      if (mode.name !== 'flow') return
+      note = ''
+      if (mode.steps && mode.open!.fields.length) mode.steps = undefined
+      else if (mode.open) mode = { name: 'flow', flows: mode.flows }
+      else mode = { name: 'run' }
+      return draw()
+    case 'flow-copy':
+      if (mode.name === 'flow') await toClipboard(mode.open!.command!)
       return
     case 'start': return void (await ask(name, () => request('run.start', shown())))
     case 'screen': return void (await ask(name, () => request('run.screen', shown())))
@@ -877,11 +1174,23 @@ async function press(name: string): Promise<void> {
       document.querySelector('main')!.scrollTo(0, 0)
       return void readCrew()
     case 'settings':
+      note = ''
       mode = { name: 'settings' }
       draw()
+      if (!view?.board && view?.id) void readPackages()
       agents = await request('agents.get').catch(() => agents)
       draw()
       return void readTuning()
+    case 'packages':
+      mode = { name: 'packages' }
+      return draw()
+    case 'packages-check':
+    case 'packages-update': {
+      const what = name === 'packages-check' ? 'packages.check' : 'packages.update'
+      const reply = await ask(name, () => request(what, { project: view!.id! }, { timeoutMs: 120_000 }))
+      if (reply && 'list' in reply) packages = reply
+      return draw()
+    }
     case 'ask':
       mode = { name: 'ask' }
       draw()
@@ -945,27 +1254,20 @@ async function press(name: string): Promise<void> {
       return void (await request('runs.list', { ...shown(), open }))
     }
     case 'current': return pickRun(null)
-    case 'add': {
-      const state: Mode = { name: 'add', picked: new Set() }
-      mode = state
-      const reply = await ask(name, () => request('queue.items', shown(), slow))
-      if (reply && 'items' in reply) state.items = reply.items
-      else mode = { name: 'run' }
-      return draw()
-    }
+    case 'add': return readItems(taken.get(view!.id!))
     case 'add-next': {
       if (mode.name !== 'add') return
       const state = mode
       const keys = state.items!.filter((item) => state.picked.has(item.key)).map((item) => item.key)
-      const reply = await ask(name, () => request('queue.preview', { ...shown(), keys }, slow))
+      const reply = await ask(name, () => request('queue.preview', { ...shown(), keys, ...(state.source && { source: state.source }) }, slow))
       if (reply && 'added' in reply) state.added = reply.added
       return draw()
     }
     case 'add-now': {
       if (mode.name !== 'add') return
-      const { picked, items } = mode
+      const { picked, items, source } = mode
       const keys = items!.filter((item) => picked.has(item.key)).map((item) => item.key)
-      if (await ask(name, () => request('queue.add', { ...shown(), keys }, slow))) mode = { name: 'run' }
+      if (await ask(name, () => request('queue.add', { ...shown(), keys, ...(source && { source }) }, slow))) mode = { name: 'run' }
       return draw()
     }
     case 'add-again':
@@ -996,8 +1298,10 @@ let token: string | undefined
 async function copy(): Promise<void> {
   const node = mode.name === 'session' ? view!.session!.node : undefined
   const reply = await ask('copy', () => request('run.brief', { ...shown(), ...(node && { node }) }))
-  if (!reply || !('text' in reply)) return
-  const { text } = reply
+  if (reply && 'text' in reply) await toClipboard(reply.text)
+}
+
+async function toClipboard(text: string): Promise<void> {
   // Orca may not let a panel write to the clipboard. The worker can.
   const done = await navigator.clipboard?.writeText(text).then(() => true, () => false)
   if (!done && !(await ask('copy', () => request('clipboard.write', { text })))) return
@@ -1007,6 +1311,34 @@ async function copy(): Promise<void> {
     copied = false
     draw()
   }, 2_000)
+}
+
+function openFlow(name: string): void {
+  if (mode.name !== 'flow' || pending) return
+  mode.open = mode.flows!.find((one) => one.name === name)
+  draw()
+  document.querySelector('main')!.scrollTo(0, 0)
+  // Without anything to ask, the steps are what is left to see.
+  if (!mode.open!.fields.length && !mode.open!.command) void planFlow()
+  else document.querySelector<HTMLElement>('[data-field]')?.focus()
+}
+
+/** Autopilot checks what the person has entered and says which steps will follow. */
+async function planFlow(): Promise<void> {
+  if (mode.name !== 'flow' || !mode.open || (mode.open.fields.length && !isFilled(mode.open))) return
+  const state = mode
+  const open = mode.open
+  const reply = await ask('flow-next', () => request('flow.plan', { project: view!.id!, name: open.name, values: given(open) }, slow))
+  if (mode !== state || state.open !== open) return
+  if (reply && 'steps' in reply) state.steps = reply.steps
+  // The reason is on screen, and without fields there is nothing to correct here.
+  else if (!open.fields.length) state.open = undefined
+  // Autopilot names the input it refuses: "… input.discount: expected integer, constraint maximum = 90, expected --input …".
+  const [, name, why] = /input\.([\w-]+): (?:.*?constraint )?(.*?)(?:, expected --input|$)/.exec(note) ?? []
+  const field = open.fields.find((one) => one.name === name)
+  if (field) note = words.badField(field.about ?? field.name, why!)
+  draw()
+  if (field) document.querySelector<HTMLElement>(`[data-field="${CSS.escape(field.name)}"]`)?.focus()
 }
 
 const BIG = 24 * 1024 * 1024
@@ -1067,6 +1399,30 @@ async function readTuning(change?: { model?: string; effort?: string }): Promise
   if (agents.chosen !== agent) return
   tuning = next
   if (change) agents = await request('agents.get').catch(() => agents)
+  draw()
+}
+
+async function readPackages(): Promise<void> {
+  const project = view!.id!
+  packages = undefined
+  const reply = await request('packages.get', { project }, slow).catch(() => undefined)
+  // Without an answer the settings simply do not name them.
+  if (view?.id !== project || !reply || 'ok' in reply) return
+  packages = reply
+  draw()
+}
+
+/** The free tasks of one source. Every one of them has its own list and its own picks. */
+async function readItems(source: string | undefined): Promise<void> {
+  const sources = mode.name === 'add' ? mode.sources : undefined
+  const state: Extract<Mode, { name: 'add' }> = { name: 'add', picked: new Set(), ...(source !== undefined && { source }), ...(sources && { sources }) }
+  mode = state
+  const reply = await ask('add', () => request('queue.items', { ...shown(), ...(source !== undefined && { source }) }, slow))
+  if (mode !== state) return
+  if (reply && 'items' in reply) {
+    Object.assign(state, { items: reply.items, sources: reply.sources, source: reply.source })
+    if (reply.source !== undefined) taken.set(view!.id!, reply.source)
+  } else mode = { name: 'run' }
   draw()
 }
 
@@ -1134,9 +1490,16 @@ document.addEventListener('click', (event) => {
     return
   }
   const target = (event.target as Element).closest<HTMLElement>('button')
+  if (menu && !(event.target as Element).closest('.menu, [data-act=more]')) {
+    menu = false
+    draw()
+  }
   if (!target) return
-  const { act, task, run, node, agent, language: pick, file, wide: group, post, at, hand, visit, need } = target.dataset
+  const { drop: away, source, flow, act, task, run, node, agent, language: pick, file, wide: group, post, at, hand, visit, need } = target.dataset
   if (visit) void go(() => request('board.visit', { project: visit, ...(need && { need }) }, slow))
+  if (away) void drop(away)
+  if (source && target.getAttribute('aria-pressed') !== 'true') void readItems(source)
+  if (flow) openFlow(flow)
   if (post) openPost(post, at!)
   if (hand && target.getAttribute('aria-pressed') !== 'true') void assign(picking!.operation, { agent: hand })
   if (file) void openFile(file, target.dataset.name!)
@@ -1160,6 +1523,12 @@ document.addEventListener('click', (event) => {
 document.addEventListener('input', (event) => {
   const target = event.target
   if (target instanceof HTMLTextAreaElement && target.dataset.draft) drafts.set(target.dataset.draft, target.value)
+  const field = (target as HTMLInputElement).dataset.field
+  if (field && mode.name === 'flow') {
+    const { type, checked, value } = target as HTMLInputElement
+    given(mode.open!)[field] = type === 'checkbox' ? String(checked) : value
+    patch('foot', foot())
+  }
   if (target instanceof HTMLInputElement && target.dataset.pick && mode.name === 'add') {
     if (target.checked) mode.picked.add(target.dataset.pick)
     else mode.picked.delete(target.dataset.pick)
@@ -1191,10 +1560,31 @@ document.addEventListener('change', (event) => {
   void readTuning(target.dataset.tune === 'effort' ? { model, effort: target.value }
     : target.value ? { model: target.value, effort } : {})
 })
+document.addEventListener('pointerover', (event) => {
+  // Once the row is drawn again, the browser reports the list around it for a moment.
+  const row = dropping && document.querySelector('.slot.asks')
+  if (!row || row.contains(event.target as Element) || (event.target as Element).contains(row)) return
+  dropping = ''
+  draw()
+})
+// A ring around what was pressed with the mouse only gets in the way.
+document.addEventListener('pointerdown', () => document.body.removeAttribute('data-keys'), { capture: true })
 document.addEventListener('keydown', (event) => {
+  if (/^(Tab|Arrow\w+)$/.test(event.key)) document.body.setAttribute('data-keys', '')
+  arrangeByKey(event, event.target as HTMLElement)
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && (event.target as HTMLElement).dataset.draft) void press('answer')
+  // A line ends with Enter, a longer text with the same keys as an answer.
+  const field = (event.target as HTMLElement).dataset.field && !event.isComposing
+  if (field && event.key === 'Enter' && (event.metaKey || event.ctrlKey || event.target instanceof HTMLInputElement)) void press('flow-next')
   if (event.key !== 'Escape' || event.defaultPrevented) return
-  if (choosing) {
+  if (queue.active()) queue.cancel()
+  else if (dropping) {
+    dropping = ''
+    draw()
+  } else if (menu) {
+    menu = false
+    draw()
+  } else if (choosing) {
     choosing = false
     draw()
   } else if (picking) {
@@ -1203,6 +1593,8 @@ document.addEventListener('keydown', (event) => {
   } else if (confirming) void press('cancel')
   else if (mode.name === 'runs') void press('runs-close')
   else if (mode.name === 'add') void press('back')
+  else if (mode.name === 'flow') void press('flow-back')
+  else if (mode.name === 'packages') void press('settings')
   // Back through the board to the project that is open in Orca, if it has Autopilot.
   else if (mode.name === 'board') void go(() => request('board.open', { open: false }))
   else if (view?.tour && /^(run|ask)$/.test(mode.name)) void press('board')

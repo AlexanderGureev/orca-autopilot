@@ -1,18 +1,20 @@
 // Shows Autopilot's runs in the panel and the status bar and runs its commands. The worker keeps no
 // run state of its own: a restart reads everything again from ap.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { ApError, call, follow, resolve, type Stream } from './ap.ts'
+import { ApError, call, drive, follow, quoted, shell, type Stream } from './ap.ts'
 import { board, need, type Place, places, take, type Want, wants, work } from './board.ts'
 import { brief } from './brief.ts'
-import { CrewChoice, isOpen } from './crew.ts'
+import { CrewChoice, isEmpty, isOpen } from './crew.ts'
 import { AgentChoice, orcaCli, toClipboard } from './cli.ts'
+import { flowArgs, flows, preview, type Values } from './flows.ts'
+import { installed, isUnsynced, update, updates } from './packages.ts'
 import { graph, type Graph } from './graph.ts'
-import type { Board, Failure, Hand, Item, Question, Reply, Row, Run as RunView, Session, Target, View } from './protocol.ts'
+import type { Board, Failure, Hand, Item, Packages, Question, Reply, Row, Run as RunView, Session, Target, View } from './protocol.ts'
 import { documents, folders, isMerged, merge, obstacle, openFolder, readFile, readObject, resultOf, spent, tidy, tips, type Version, versionOf } from './results.ts'
 import { asks, current, Follower, type Project, type Run, short, shown } from './runs.ts'
 import { SessionLog } from './sessions.ts'
 import { language, speak } from './text.ts'
-import { activeTask, documentNames, gist, hasResult, outputs, phase, question, row, run as viewOf, taskName, taskOutputs, taskTitle, title } from './view.ts'
+import { activeTask, canTake, cut, documentNames, gist, hasResult, outputs, phase, question, questions, row, run as viewOf, tasks, taskName, taskOutputs, taskTitle, title } from './view.ts'
 
 const HOLD_MS = 100_000
 const HOLD_GAP_MS = 2_000
@@ -21,8 +23,10 @@ const LOOK_MS = 3_000
 const POST_GAP_MS = 80
 // The panel needs a moment to open after it was called.
 const SUMMON_MS = 5_000
+// Steps that end together write to the queue many times in a second or two.
+const EDIT_MS = 8_000
+const EDIT_GAP_MS = 150
 
-const quoted = (text: string) => (/^[\w./:@-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`)
 // Orca passes plain JSON only and refuses a field that is present but undefined.
 const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 
@@ -32,8 +36,7 @@ export function deactivate(): void {
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  // Terminals of this plugin by run.
-  const drivers = new Map<string, string>()
+  // Terminals with ap watch by run.
   const screens = new Map<string, string>()
   const voices = new Map<string, { node: string; stream: Stream; text?: string }>()
   /** As set in Orca. Empty for the installed one. */
@@ -169,7 +172,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const known = said.get(want.key)
     if (known || want.stopped) return known ?? { kind: 'stopped', text: '' }
     const found = want.request
-      ? await call(ap, project.path, ['show', want.request, '--run', run.id]).then((shown) => ({ kind: shown.kind, text: gist(shown) }))
+      ? await call(ap, project.path, ['show', want.request, '--run', run.id]).then((shown) => ({ kind: shown.retry ? 'retry' : shown.kind, text: gist(shown) }))
       : await call(ap, project.path, ['inspect', '--run', run.id, '--', want.node!]).then(({ result }) => ({ kind: 'failure', text: String(result?.reason ?? '') }))
     said.set(want.key, found)
     return found
@@ -248,7 +251,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const problem = project.problem ?? run?.problem
     if (problem) return { kind: 'problem', problem: { code: problem.code, message: problem.message }, ...base }
 
-    const at = listing || hasResult(run?.summary ?? {}) ? await tips(project) : new Map()
+    const at = listing || canTake(run?.summary ?? {}) ? await tips(project) : new Map()
     const rows = listing
       ? await Promise.all([...project.runs.values()].map(async ({ row: line, summary }): Promise<Row> =>
           row(line, summary, project.branch, summary && hasResult(summary)
@@ -256,9 +259,11 @@ export default function activate(orca: OrcaWorkerApi): void {
             : undefined)))
       : undefined
     if (!run?.summary) return { kind: run ? 'reading' : 'empty', ...base, rows }
+    if (isEmpty(run)) return { kind: 'empty', ...base, rows, queue: run.id }
     const now = await shapeOf(project, run, at)
     return {
       kind: 'run', ...base, rows, picked: run !== current(project), starting: runs.starting(project, run) || undefined,
+      outdated: (run.outdated && isOpen(run) && phase(run.summary) !== 'stopping') || undefined,
       run: now, session: await sessionOf(project, run, now), refused: isOpen(run) ? crew.refused.get(run.id) : undefined
     }
   }
@@ -313,7 +318,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function shapeOf(project: Project, run: Run, at: Map<string, string>): Promise<RunView> {
     const { summary } = run
-    const requests: string[] = summary.attention.map((one: any) => one.requestId).filter((id: any) => id && !answered.has(id))
+    const requests: string[] = questions(summary).map((one) => one.requestId).filter((id) => !answered.has(id))
     const open = requests.find((id) => id === tour?.key) ?? requests[0]
     if (!open || run.row.closed) asked = undefined
     else if (asked?.id !== open) {
@@ -341,16 +346,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     shape = job && details ? graph(job, details.data.nodes, summary, story, said) : { rows: [], logs: new Map() }
     failed = await failureOf(project, run).catch((error) => (log('failure', error), undefined))
 
-    const merged = hasResult(summary) && (await isMerged(project, run, at))
+    const merged = canTake(summary) && (await isMerged(project, run, at))
     const opened = merged ? await folders(orca, project, run) : []
     const clean = await Promise.all(opened.map((one) => spent(project, one)))
     return viewOf(summary, {
       story,
+      // ap move and ap remove work on the open queue of the branch and on no other.
+      arrange: run === current(project) && !run.row.closed && !!summary.queueWorkspace && phase(summary) !== 'stopping',
       question: asked?.question,
       failure: failed,
       merged,
       folder: !opened.length ? undefined : clean.every(Boolean) ? 'clean' : 'changed',
-      obstacle: hasResult(summary) && !merged ? await obstacle(project, run, at) : undefined,
+      obstacle: canTake(summary) && !merged ? await obstacle(project, run, at) : undefined,
       open: job && details ? { task: job, steps: shape.rows, outputs: taskOutputs(details.data, summary) } : undefined
     })
   }
@@ -407,7 +414,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const project = inFocus()
     const own = project && current(project)
     // A lone run is worth its name. More of them are only counted.
-    const one = [...waiting, ...working][0]?.place ?? (own?.summary && own.summary.state !== 'cancelled' ? { project: project!, run: own } : undefined)
+    const one = [...waiting, ...working][0]?.place ?? (own?.summary && own.summary.state !== 'cancelled' && !isEmpty(own) ? { project: project!, run: own } : undefined)
     const asked = waiting.some((one) => one.list.some((want) => want.request))
     const now = one && viewOf(one.run.summary, {})
 
@@ -425,7 +432,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const done: Reply = { ok: true }
   const refuse = (code: string, message: string): Failure => ({ ok: false, code, message })
   const moved = () => refuse('moved', 'The run on screen is no longer the shown one')
-  const failure = (error: unknown): Failure =>
+  const failure = (error: unknown): Failure => isUnsynced(error) ? refuse('unsynced', (error as Error).message) :
     refuse(String((error as { code?: unknown }).code ?? 'failed'), error instanceof Error ? error.message : String(error))
 
   /** The project a command is meant for, unless its panel has shown another run since. */
@@ -450,53 +457,53 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  // The driver lives in an Orca terminal, so neither a plugin reload nor the panel can end it.
-  async function drive(project: Project, run: Run, args: string[], cursor?: number): Promise<void> {
-    runs.expect(project, run, cursor)
-    try {
-      drivers.set(run.id, await terminal(project, args))
-    } catch (error) {
-      project.expected = undefined
-      throw error
-    }
-  }
+  /** Starts a driver and throws only when it refuses. */
+  const driver = (project: Project, args: string[], expected?: Project['expected']) => new Promise<never>((_, fail) => {
+    drive(ap, project.path, args).catch((error) => {
+      log('driver', error)
+      fail(error)
+    }).finally(() => {
+      if (expected && project.expected === expected) project.expected = undefined
+      void runs.check(project)
+    })
+  })
 
-  // The driver needs a moment, and a second press must not open a second terminal.
+  // The driver needs a moment, and a second press must not start a second one.
   async function launch(project: Project, run: Run, args: string[]): Promise<void> {
     if (runs.starting(project, run)) return
     // A run that was added a moment ago may still wait for its agents.
     await settle(project)
-    if (!runs.starting(project, run)) await drive(project, run, args, run.summary.cursor)
+    if (runs.starting(project, run)) return
+    runs.expect(project, run, run.summary.cursor)
+    void runs.check(project)
+    await Promise.race([driver(project, args, project.expected), runs.started(project, run)])
   }
 
-  async function terminal(project: Project, args: string[]): Promise<string> {
-    const command = [resolve(ap), ...args].map(quoted).join(' ')
-    const opened = await orca.host.call('terminal.create', { workspaceId: project.id, title: 'Autopilot', command })
-    return opened.terminalId
-  }
+  const resume = (project: Project, run: Run) => launch(project, run, ['resume', '--run', run.id])
+  /** The driver has ended because only the person could move the run on. What they do now starts the next one. */
+  const waited = ({ summary }: Run) => !summary.live && summary.mode === 'normal' && summary.state === 'attention'
 
-  // A working driver already shows the graph. Otherwise ap watch opens it, one terminal per run.
+  // The graph in a terminal, one per run.
   async function screen(project: Project, run: Run): Promise<void> {
     const { terminals } = await orca.host.call('terminal.list', { workspaceId: project.id })
-    const open = (id: string | undefined) => terminals.some((one) => one.id === id)
-    const driver = drivers.get(run.id)
-    if (run.summary.live && open(driver)) {
-      await orca.host.call('terminal.focus', { terminalId: driver! })
-      return
-    }
-
     const old = screens.get(run.id)
-    if (open(old)) await orca.host.call('terminal.close', { terminalId: old! })
-    const id = await terminal(project, ['watch', '--run', run.id])
-    screens.set(run.id, id)
-    await orca.host.call('terminal.focus', { terminalId: id })
+    if (terminals.some((one) => one.id === old)) await orca.host.call('terminal.close', { terminalId: old! })
+    const { terminalId } = await orca.host.call('terminal.create', {
+      workspaceId: project.id, title: 'Autopilot', command: shell(ap, ['watch', '--run', run.id])
+    })
+    screens.set(run.id, terminalId)
+    await orca.host.call('terminal.focus', { terminalId })
   }
 
   async function answer(project: Project, run: Run, args: string[], input?: string): Promise<void> {
     const reply = await call(ap, project.path, ['answer', ...args], input)
     answered.add(reply.requestId)
     asked = undefined
-    if (reply.needsResume && !reply.remainingRequests) await drive(project, run, ['resume', '--run', run.id])
+    if (!reply.needsResume) return
+    // The answer has moved the run on, and only a driver should look like one.
+    await runs.status(project, run)
+    // The other questions may belong to other tasks, and this one can go on without them.
+    if (waited(run) || !reply.remainingRequests) await resume(project, run)
   }
 
   orca.panels.handle('view.get', async ({ locale }) => {
@@ -588,11 +595,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     act(target, (project, run) => answer(project, run, [id, '--run', run.id, approve ? '--approve' : '--reject'])))
   orca.panels.handle('run.pause', (target) =>
     act(target, async (project, run) => void (await call(ap, project.path, ['pause', '--run', run.id]))))
-  orca.panels.handle('run.continue', (target) =>
+  orca.panels.handle('run.continue', ({ again = [], ...target }) =>
     act(target, async (project, run) => {
-      if (run.summary.live) await call(ap, project.path, ['resume', '--run', run.id])
-      else await launch(project, run, ['resume', '--run', run.id])
+      if (run.summary.live) return void (await call(ap, project.path, ['resume', '--run', run.id]))
+      // Only the steps the person has seen on the button start anew.
+      const agreed = cut(run.summary).filter((one) => again.includes(one.requestId))
+      for (const { requestId } of agreed) await call(ap, project.path, ['answer', requestId, '--run', run.id, '--approve'])
+      // The answers have moved the run on, and only a driver should look like one.
+      if (agreed.length) await runs.status(project, run)
+      await resume(project, run)
     }))
+  orca.panels.handle('run.stop', (target) =>
+    act(target, async (project, run) => void (await call(ap, project.path, ['stop', '--run', run.id]))))
+  orca.panels.handle('run.cancel', (target) =>
+    act(target, async (project, run) => void (await call(ap, project.path, ['cancel', '--run', run.id]))))
   orca.panels.handle('run.start', (target) => act(target, (project, run) => launch(project, run, ['run'])))
   orca.panels.handle('run.screen', (target) => act(target, screen))
 
@@ -610,7 +626,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   orca.panels.handle('run.again', ({ node, token, ...target }) =>
     act(target, async (project, run) => {
-      if (!token) return launch(project, run, ['resume', '--run', run.id])
+      if (!token) return resume(project, run)
       const args = ['retry', '--run', run.id, '--confirm', token]
       const [want] = wanted({ project, run })
       if (run.summary.live) {
@@ -624,7 +640,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const now = await shapeOf(project, run, hasResult(run.summary) ? await tips(project) : new Map())
     const step = key === undefined ? undefined : partOf(key)
     return brief({
-      words, ap: quoted(resolve(ap)), quoted, project: project.name, path: project.path, branch: project.branch, run: now,
+      words, ap: shell(ap, []), quoted, project: project.name, path: project.path, branch: project.branch, run: now,
       step: step && { name: step.name || words[step.row.kind === 'merge' ? 'merging' : 'commit'], task: taskName(run.summary.jobs.find((one: any) => one.jobId === now.open!.task)), node: shape.logs.get(key!)!.at(-1)!.node }
     })
   }
@@ -665,7 +681,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function crewOf(target: Target, change?: (project: Project, run: Run | undefined) => Promise<void>) {
     const project = aimed(target)
     if (!project) return moved()
-    const run = shown(project)
+    const open = shown(project)
+    // Nobody works in a queue without tasks, so the choice is for those that will come.
+    const run = open && !isEmpty(open) ? open : undefined
     try {
       await change?.(project, run)
       const now = plain(await crew.read(project, run))
@@ -716,29 +734,40 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('queue.items', async (target) => {
+  const from = (source: string | undefined) => (source === undefined ? [] : ['--source', source])
+  orca.panels.handle('queue.items', async ({ source: wanted, ...target }) => {
     const project = aimed(target)
     if (!project) return moved()
     try {
-      const { items } = await call(ap, project.path, ['available'])
-      const free: Item[] = items.filter((one: any) => !one.jobId).map((one: any) => ({
-        key: one.key,
-        title: one.title ?? taskTitle(one).name,
-        references: one.references ?? [],
-        problem: one.problem && String(one.problem.message ?? one.problem)
-      }))
-      return plain({ items: free })
+      // An open queue keeps its own sources, so it is the queue that names them. Before 1.6.2 it did not.
+      const { sources }: { sources?: string[] } = await call(ap, project.path, ['queue'])
+      if (sources && !sources.length) return { items: [], sources }
+      const source = sources && sources.length > 1 ? sources.find((one) => one === wanted) ?? sources[0] : undefined
+      const { items } = await call(ap, project.path, ['available', ...from(source)]).catch((error) => {
+        throw /choose --source/.test(error.message) ? new ApError('oldSources', error.message) : error
+      })
+      const free = items.filter((one: any) => !one.jobId).map((one: any): Item => {
+        const { key, name } = taskTitle({ source: { key: one.key, document: { path: one.path } } })
+        return {
+          key: one.key,
+          number: (one.title ? one.key : key) || undefined,
+          title: one.title ?? name,
+          references: one.references ?? [],
+          problem: one.problem && String(one.problem.message ?? one.problem)
+        }
+      })
+      return plain({ items: free, sources, source })
     } catch (error) {
       return failure(error)
     }
   })
 
-  const add = (keys: string[], ...flags: string[]) => ['add', '--with-deps', ...flags, '--', ...keys]
-  orca.panels.handle('queue.preview', async ({ keys, ...target }) => {
+  const add = (keys: string[], source: string | undefined, ...flags: string[]) => ['add', '--with-deps', ...from(source), ...flags, '--', ...keys]
+  orca.panels.handle('queue.preview', async ({ keys, source, ...target }) => {
     const project = aimed(target)
     if (!project) return moved()
     try {
-      const { plan, change } = await call(ap, project.path, add(keys, '--dry-run'))
+      const { plan, change } = await call(ap, project.path, add(keys, source, '--dry-run'))
       const known = new Set(change.before.jobs.map((job: any) => job.jobId))
       const added = plan.queue.jobs.filter((job: any) => !known.has(job.jobId))
       return { added: added.map((job: any) => taskName(job)) }
@@ -746,17 +775,120 @@ export default function activate(orca: OrcaWorkerApi): void {
       return failure(error)
     }
   })
-  orca.panels.handle('queue.add', async ({ keys, ...target }) => {
+  orca.panels.handle('queue.add', async ({ keys, source, ...target }) => {
     const project = aimed(target)
     if (!project) return moved()
     try {
-      await call(ap, project.path, add(keys))
+      await edit(project, add(keys, source))
       await runs.check(project)
+      const run = shown(project)
+      if (run) await runs.status(project, run)
+      if (run?.summary && waited(run)) await resume(project, run)
       return done
     } catch (error) {
       return failure(error)
     }
   })
+
+  /**
+   * Changes the queue. A working driver writes to it all the time, and Autopilot refuses a change of a
+   * version that is no longer the last one, so the change waits for a quiet moment. `check` looks at
+   * the queue anew before every try.
+   */
+  async function edit(project: Project, args: string[], check?: () => Promise<void>): Promise<void> {
+    for (const until = Date.now() + EDIT_MS; ; ) {
+      await check?.()
+      try {
+        return void (await call(ap, project.path, args))
+      } catch (error) {
+        if (!(error instanceof ApError) || error.code !== 'version_conflict' || Date.now() > until) throw error
+      }
+      await new Promise((next) => setTimeout(next, EDIT_GAP_MS))
+    }
+  }
+  /** ap move and ap remove name no run, so the queue of the branch has to be the one on screen. */
+  const arrange = (target: Target, edits: (jobs: string[], run: Run) => string[][]) =>
+    act(target, async (project, run) => {
+      const jobsOf = async (): Promise<string[]> => {
+        const { runId, jobs } = await call(ap, project.path, ['queue'])
+        if (runId !== run.id) throw new ApError('moved', 'The branch has another queue now')
+        return jobs.map((job: any) => job.jobId)
+      }
+      try {
+        for (const args of edits(await jobsOf(), run)) await edit(project, args, async () => void (await jobsOf()))
+      } catch (error) {
+        throw error instanceof ApError && /already issued/.test(error.message) ? new ApError('begun', error.message) : error
+      }
+      await runs.check(project)
+    })
+  orca.panels.handle('queue.move', ({ id, before, ...target }) => arrange(target, (jobs, run) => {
+    if (before) return [['move', id, '--before', before]]
+    // Autopilot only puts one task before another, so on the way to the end the others pass this one.
+    const free = new Set(tasks(run.summary, run.story, true).filter((one) => one.free).map((one) => one.id))
+    return jobs.slice(jobs.indexOf(id) + 1).filter((other) => free.has(other)).map((other) => ['move', other, '--before', id])
+  }))
+  orca.panels.handle('queue.remove', ({ id, ...target }) => arrange(target, () => [['remove', id]]))
+
+  // ---- packages
+
+  /** Two at once would only refuse each other. */
+  const syncing = new Map<string, Promise<Packages>>()
+  const packages = (id: string, work: (ap: string, path: string) => Promise<Packages>) => flowOf(id, async (project) => {
+    const read = syncing.get(id) ?? work(ap, project.path).finally(() => syncing.delete(id))
+    syncing.set(id, read)
+    const now = await read
+    const run = current(project)
+    return { ...now, queue: isOpen(run) && !isEmpty(run) && !!run.summary.queueWorkspace }
+  })
+  orca.panels.handle('packages.get', ({ project: id }) => packages(id, installed))
+  orca.panels.handle('packages.check', ({ project: id }) => packages(id, updates))
+  orca.panels.handle('packages.update', async ({ project: id }) => {
+    const reply = await packages(id, update)
+    const project = runs.projects.get(id)
+    if (project) void runs.check(project)
+    return reply
+  })
+
+  // ---- workflows beside the queue
+
+  async function flowOf<T>(id: string, work: (project: Project) => Promise<T>): Promise<T | Failure> {
+    const project = inFocus()
+    if (!project || project.id !== id) return moved()
+    try {
+      return plain(await work(project))
+    } catch (error) {
+      if (!(error instanceof ApError)) log('workflow', error)
+      return failure(error)
+    }
+  }
+  orca.panels.handle('flows.list', ({ project: id }) => flowOf(id, async ({ path }) =>
+    ({ flows: await flows(ap, path, (args) => shell(ap, args)) })))
+  orca.panels.handle('flow.plan', ({ project: id, name, values }) => flowOf(id, async ({ path }) =>
+    ({ steps: preview(await call(ap, path, ['plan', ...(await flowArgs(ap, path, name, values))])) })))
+
+  /** The projects where a workflow is on its way, so a second press does not start it twice. */
+  const starts = new Map<string, Promise<Reply>>()
+  async function startFlow(project: Project, name: string, values: Values): Promise<Reply> {
+    const args = await flowArgs(ap, project.path, name, values)
+    const { runs: before } = await call(ap, project.path, ['history'])
+    const run = await Promise.race([driver(project, ['run', ...args]), runs.appeared(project, name, new Set(before.map((one: any) => one.runId)))])
+    if (!run) throw new ApError('noStart', 'The run did not show itself')
+    // The queue keeps the screen, so a workflow beside it has to be picked.
+    if (project === inFocus()) {
+      project.picked = run === current(project) ? undefined : run.id
+      listing = false
+      closeSession()
+    }
+    await runs.read(project)
+    await refresh()
+    return done
+  }
+  orca.panels.handle('flow.start', ({ project: id, name, values }) => flowOf(id, (project) => {
+    const start = starts.get(id) ?? startFlow(project, name, values).finally(() => starts.delete(id))
+    starts.set(id, start)
+    return start
+  }))
+
   orca.panels.handle('board.open', ({ open }) => openBoard(open))
   orca.panels.handle('board.visit', async ({ project: id, need: key }) => {
     const project = runs.projects.get(id)

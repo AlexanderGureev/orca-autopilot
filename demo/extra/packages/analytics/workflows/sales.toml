@@ -1,0 +1,6 @@
+version = 1
+description = "How many orders the shop had this week"
+
+[[nodes]]
+id = "sales"
+uses = "sales@1"

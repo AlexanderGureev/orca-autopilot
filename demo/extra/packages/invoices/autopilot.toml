@@ -1,0 +1,6 @@
+version = 2
+
+[operations."print@1"]
+kind = "command"
+description = "Print the invoice of an order"
+argv = ["/bin/echo", "The invoice is printed"]
