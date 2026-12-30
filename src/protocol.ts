@@ -103,6 +103,8 @@ export interface Session {
   /** What the program said at the end, and what the step returned. */
   message?: string
   outputs: Output[]
+  /** How the person let this attempt start after a failure. */
+  way?: Way['mode']
   /** Counted from zero. */
   attempt: number
   attempts: number
@@ -110,6 +112,12 @@ export interface Session {
   /** The beginning is left out. */
   cut: boolean
   entries: Entry[]
+}
+
+export interface Bots {
+  list: { id: string; name: string; ready: boolean }[]
+  chosen: string
+  problem?: string
 }
 
 export interface Agents {
@@ -196,6 +204,13 @@ export interface Result {
   folder?: 'clean' | 'changed'
 }
 
+/** A way to run a failed step again. Autopilot takes it only with the token of this very offer. */
+export interface Way {
+  /** In the conversation the agent already has, or in a new one. An older Autopilot does not tell. */
+  mode?: 'continue' | 'new'
+  token: string
+}
+
 export interface Run {
   id: string
   /** Task numbers of a queue or the name of a direct workflow. Empty for a queue without tasks. */
@@ -215,9 +230,16 @@ export interface Run {
   moreQuestions: number
   /** The steps a halt has cut off. They start anew when the run goes on, by the requests named here. */
   cut?: { request: string; task: string; step: string }[]
-  /** `again` is how Autopilot lets the step run once more, if it does. */
   failure?: {
-    task: string; node: string; step: string; reason: string; again?: 'resume' | 'retry'
+    task: string; node: string; step: string; reason: string
+    /** How Autopilot lets the step run once more, if it does: together with the run, or in one of these ways. */
+    again?: 'resume' | Way[]
+    /** The provider no longer has the conversation the step had to continue. */
+    lost?: boolean
+    /** To run it again also ends a pause or a stop. */
+    wakes?: boolean
+    /** The attempt that failed has a log. */
+    log?: boolean
     /** Of an agent that can be replaced before the step runs again, with the agent of that next call. */
     operation?: string; next?: Pick<Hand, 'name' | 'executor'>
   }
@@ -419,7 +441,8 @@ declare module 'orca' {
     'run.screen': { input: Target; output: Reply }
     /** Starts the chosen agent on the question, the failure, the finished run or one step. */
     'run.discuss': { input: Target & { node?: string }; output: Reply }
-    'session.open': { input: Target & { node: string; attempt?: number }; output: Reply }
+    /** Without a node it is the attempt that has failed. */
+    'session.open': { input: Target & { node?: string; attempt?: number }; output: Reply }
     'session.close': { output: Reply }
     /** Who does the steps of the run on screen, or of the next runs when it is over. */
     'crew.get': { input: Target; output: Crew | Failure }
@@ -427,12 +450,14 @@ declare module 'orca' {
     'crew.choose': { input: Target & { operation: string; choice: Choice; keep: boolean }; output: Crew | Failure }
     'crew.keep': { input: Target & { operation: string; keep: boolean }; output: Crew | Failure }
     'crew.models': { input: { executor: string }; output: Tuning['models'] }
+    'bots.get': { output: Bots }
+    'bots.choose': { input: { id: string }; output: Bots | Failure }
+    'bots.test': { output: Reply }
     'agents.get': { output: Agents }
     'agents.choose': { input: { id: string }; output: Agents }
     'agents.tuning': { input: { agent: string }; output: Tuning }
     'agents.tune': { input: { agent: string; model?: string; effort?: string }; output: Tuning }
-    /** Asks for the terms of a retry. Autopilot gives a token when an agent has to start again. */
-    'run.offer': { input: Target & { node: string }; output: { token?: string } | Failure }
+    /** Runs a failed step again. The token is that of the way the person has chosen. */
     'run.again': { input: Target & { node: string; token?: string }; output: Reply }
     /** The facts about the run and the commands to read more, for a conversation with any agent. */
     'run.brief': { input: Target & { node?: string }; output: { text: string } | Failure }

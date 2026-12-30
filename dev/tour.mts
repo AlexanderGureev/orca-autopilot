@@ -21,7 +21,7 @@ mkdirSync(shots, { recursive: true })
 Object.assign(process.env, {
   DEMO_ROOT: join('/tmp/orca-autopilot-tour', `${route}-${locale}`),
   DEMO_PACE: /^(question|queue|session|flow|readme|crew|arrange|stop)$/.test(route) ? '0.4' : '0.12',
-  ...(route === 'failure' && { DEMO_FAIL: 'impl' }),
+  ...(route === 'failure' && { DEMO_FAIL: 'impl lost' }),
   ...(route === 'readme' && { DEMO_LANG: locale }),
   ...(/^(sources|packages)$/.test(route) && { DEMO_EXTRA: '1' }),
   ...(route === 'missing' && { AP: '/nowhere/ap' }),
@@ -261,7 +261,8 @@ const routes: Record<string, () => Promise<void>> = {
     await shot('failure')
     writeFileSync(join(process.env.DEMO_ROOT!, 'billing/home/fail'), '')
     await page.locator('[data-act=again]').click()
-    await page.locator('[data-act=again-now]').click()
+    await page.waitForTimeout(600)
+    await page.locator('[data-act=way-continue]').click()
     await wait(words.noNeeds)
     await page.locator('.item .now').nth(1).waitFor()
     await shot('settled')
@@ -827,8 +828,60 @@ const routes: Record<string, () => Promise<void>> = {
     await press(words.start)
     await wait(words.stepFailed('impl'))
     await wait(words.phase.stopped)
-    await wait('Could not find the schema')
+    await wait('HTTP 429')
     await shot('stopped')
+
+    // The agent has a conversation to go on with, so there are two ways. Each is one press, but a
+    // double press on the first button chooses none of them.
+    const ways = () => page.locator('.way').evaluateAll((all) => all.map((one) => one.getAttribute('data-act')))
+    const again = page.locator('[data-act=again]')
+    const { x, y } = (await again.boundingBox())!
+    await page.mouse.dblclick(x + 20, y + 10)
+    await page.locator('.ways').waitFor()
+    expect('ways', await ways(), ['way-continue', 'way-new'])
+    await page.waitForTimeout(700)
+    expect('nothing has started', await page.locator('.ways').count(), 1)
+    await shot('ways')
+    await press(words.diagnose)
+    await wait(/HTTP 429/)
+    await shot('diagnostics')
+    await page.keyboard.press('Escape')
+
+    // Another agent has no conversation to go on with. The first one still does.
+    await press(words.cancel)
+    const give = async (from: string, to: string) => {
+      await page.locator('#card').getByRole('button', { name: words.changeAgent('impl', from), exact: true }).click()
+      await page.locator(`#card [data-hand=${to}]`).click()
+      await page.locator('[data-act=again]', { hasText: to }).click()
+    }
+    await give('claude', 'codex')
+    await wait(words.onlyNew('codex'))
+    expect('ways', await ways(), [])
+    await shot('no-session')
+    await press(words.cancel)
+    await give('codex', 'claude')
+    await page.locator('.ways').waitFor()
+    await page.waitForTimeout(600)
+
+    // The run changes under the open choice. Autopilot refuses the old version, and the ways are there anew.
+    await run(join(root, 'demo/ap'), ['pause', '--json'], { cwd: join(process.env.DEMO_ROOT!, 'shop') })
+    await page.locator('[data-act=way-continue]').click()
+    await wait(words.errors.version_conflict!)
+    await wait(words.alsoWakes)
+    expect('refusals', harness.logs.splice(0).map((line) => /^driver: The version has changed/.test(line)), [true])
+    expect('ways', await ways(), ['way-continue', 'way-new'])
+    await shot('conflict')
+    await page.waitForTimeout(600)
+
+    // The conversation turns out to be gone. Autopilot starts no new one on its own.
+    await page.locator('[data-act=way-continue]').click()
+    await wait(words.lostSession)
+    await shot('lost')
+    await press(`${words.again}: claude`)
+    await wait(words.wayHint.new('claude'))
+    expect('ways', await ways(), [])
+    await shot('only-new')
+    await page.keyboard.press('Escape')
 
     // Another agent takes the step over, for this run only.
     await page.locator('#card').getByRole('button', { name: words.changeAgent('impl', 'claude'), exact: true }).click()
@@ -836,15 +889,20 @@ const routes: Record<string, () => Promise<void>> = {
     await shot('other')
     await page.locator('[data-hand=codex]').click()
 
-    // A retry has terms, so it takes a second press. Autopilot checks the version the person saw.
     await press(`${words.again}: codex`)
-    await wait(words.confirmAgain('impl'))
-    await shot('again')
+    await wait(words.wayHint.new('codex'))
     writeFileSync(join(process.env.DEMO_ROOT!, 'home/fail'), '')
-    await press(`${words.again}: codex`)
+    await page.waitForTimeout(600)
+    await press(`${words.way.new}: codex`)
     await wait(words.checked)
     expect('agent', await page.locator('[data-step]', { hasText: 'impl' }).locator('.who').textContent(), 'codex')
     expect('terminals', harness.calls.filter((one) => one.method === 'terminal.create').length, 0)
+    await page.locator('[data-node="J1/impl"]').click()
+    await wait(`${words.attempt(3, 3)} · ${words.wayTaken.new}`)
+    await page.locator('[data-act=attempt-back]').click()
+    await wait(`${words.attempt(2, 3)} · ${words.wayTaken.continue}`)
+    await wait(words.notices.lost!)
+    await shot('attempts')
   },
 
   // Programs, a foreach over what one of them returned, a skipped step and a file to read.
@@ -924,6 +982,10 @@ const routes: Record<string, () => Promise<void>> = {
     const ru = speak('ru')
     await wait(words.start)
     await press(words.settings)
+    await page.locator('[data-bot]').selectOption('test')
+    await press(words.telegram.test)
+    await wait(words.telegram.sent)
+    expect('Telegram test', readFileSync(join(process.env.DEMO_ROOT!, 'sent.txt'), 'utf8'), words.telegram.sample)
     await shot('english')
     await press('Русский')
     await page.getByRole('heading', { name: ru.settings }).waitFor()

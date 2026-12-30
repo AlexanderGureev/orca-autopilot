@@ -12,13 +12,22 @@ const run = promisify(execFile)
  * What a program prints. It is read as bytes: Orca runs the worker on Bun, and there a program may never
  * seem to end when its text is decoded on the way.
  */
-export async function exec(program: string, args: string[], options: { cwd?: string; maxBuffer?: number } = {}): Promise<Buffer> {
-  return (await run(program, args, { ...options, encoding: 'buffer' })).stdout
+export async function exec(program: string, args: string[], options: { cwd?: string; maxBuffer?: number; input?: string } = {}): Promise<Buffer> {
+  const { input, ...config } = options
+  const reply = run(program, args, { ...config, encoding: 'buffer' })
+  if (input !== undefined) {
+    // A CLI refusal can close the pipe before it has read the message. Its JSON explains why.
+    reply.child.stdin?.on('error', () => {}).end(input)
+  }
+  return (await reply).stdout
 }
 
-export async function orcaCli(...args: string[]): Promise<any> {
+export const orcaCli = (...args: string[]) => orcaInput(undefined, ...args)
+
+/** Messages go to stdin, away from process listings and command diagnostics. */
+export async function orcaInput(input: string | undefined, ...args: string[]): Promise<any> {
   const program = process.env.ORCA_CLI_COMMAND ?? 'orca'
-  const reply = await exec(program, [...args, '--json']).catch((error) => {
+  const reply = await exec(program, [...args, '--json'], { input }).catch((error) => {
     // A refusal comes as JSON too, with exit code 1.
     if (error.stdout?.length) return error.stdout as Buffer
     throw new ApError('orca', error.message)

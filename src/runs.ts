@@ -78,7 +78,7 @@ export class Follower {
   command = ''
   private stopped = false
   private orca: OrcaWorkerApi
-  private changed: () => void
+  private changed: (project?: Project) => void
   private watched: (project: Project) => Watched
   private settle: (project: Project) => Promise<{ changed: Run[]; soon: boolean }>
 
@@ -87,7 +87,7 @@ export class Follower {
    * appeared, names those it changed and asks to look for new ones sooner.
    */
   constructor(
-    orca: OrcaWorkerApi, changed: () => void, watched: (project: Project) => Watched,
+    orca: OrcaWorkerApi, changed: (project?: Project) => void, watched: (project: Project) => Watched,
     settle: (project: Project) => Promise<{ changed: Run[]; soon: boolean }>
   ) {
     this.orca = orca
@@ -143,7 +143,7 @@ export class Follower {
 
     project.checking = false
     this.schedule(project)
-    this.changed()
+    if (this.projects.get(project.id) === project) this.changed(project)
   }
 
   /** Reads the summaries that the screen and the status bar need and do not have. */
@@ -188,7 +188,7 @@ export class Follower {
   private watch(project: Project, run: Run): void {
     run.stream = follow(this.command, project.path, ['watch', '--run', run.id], (summary) => {
       run.summary = summary
-      this.changed()
+      if (this.holds(project, run)) this.changed(project)
     }, () => {
       run.stream = undefined
       void this.check(project)

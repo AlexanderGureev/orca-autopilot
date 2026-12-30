@@ -65,7 +65,7 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
   ] } })
   // Beside the link to the project, never beside the project itself.
   process.env.ORCA_CLI_COMMAND = join(process.env.DEMO_ROOT!, 'orca')
-  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\necho "$*" >> '${process.env.DEMO_ROOT}/cli.log'\nif [ "$1 $2" = 'agent installed' ]; then echo '${installed}'; exit; fi\nif [ "$1 $2" = 'agent models' ]; then [ "$4" = codex ] && echo '${models}' && exit; echo '{"ok":false,"error":{"code":"unsupported","message":"No models"}}'; exit 1; fi\nif [ "$1 $2" = 'agent launch' ]; then echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_1"}}}'; exit; fi\nif [ "$1" = terminal ]; then echo '{"ok":true,"result":{}}'; exit; fi\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\necho '{"ok":true,"result":{}}'\n`, { mode: 0o755 })
+  writeFileSync(process.env.ORCA_CLI_COMMAND, `#!/bin/sh\nset -e\necho "$*" >> '${process.env.DEMO_ROOT}/cli.log'\nif [ "$1 $2" = 'bot list' ]; then echo '{"ok":true,"result":{"bots":[{"id":"test","name":"Shop bot","linked":["Telegram @shop"]}]}}'; exit; fi\nif [ "$1 $2" = 'bot post' ]; then cat > '${process.env.DEMO_ROOT}/sent.txt'; echo '{"ok":true,"result":{"status":"queued","source":"telegram"}}'; exit; fi\nif [ "$1 $2" = 'agent installed' ]; then echo '${installed}'; exit; fi\nif [ "$1 $2" = 'agent models' ]; then [ "$4" = codex ] && echo '${models}' && exit; echo '{"ok":false,"error":{"code":"unsupported","message":"No models"}}'; exit 1; fi\nif [ "$1 $2" = 'agent launch' ]; then echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_1"}}}'; exit; fi\nif [ "$1" = terminal ]; then echo '{"ok":true,"result":{}}'; exit; fi\ncd '${shop}'\nbranch=$(git -C "$4" branch --show-current)\ngit worktree remove "$4"\ngit branch -q -d "$branch"\necho '{"ok":true,"result":{}}'\n`, { mode: 0o755 })
 
   // The clipboard of the person who runs this stays as it is.
   const bin = join(process.env.DEMO_ROOT!, 'bin')
@@ -106,6 +106,7 @@ export async function start(env: Record<string, string> = {}): Promise<Harness> 
     host: { call, has: () => true },
     commands: { register: () => ({ dispose() {} }) },
     events: { on: (_name: string, listener: (event: { context: typeof context }) => void) => (moved.add(listener), { dispose() {} }) },
+    storage: { get: async () => null, set: async () => {} },
     settings: {
       get: async (key: string) => saved[key],
       set: async (key: string, value: unknown) => {

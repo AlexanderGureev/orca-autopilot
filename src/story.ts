@@ -1,5 +1,7 @@
 // What the event log of a run tells about its attempts: who worked, for how long and with what
 // outcome. Autopilot dates every record, so the time of a step is a sum and not a guess.
+import type { Way } from './protocol.ts'
+
 export type Definitions = Record<string, { kind: string; executor?: string; argv?: string[]; outputs?: Record<string, { format?: string }> }>
 
 export interface Attempt {
@@ -17,6 +19,8 @@ export interface Attempt {
   effort?: string
   /** initial, answer or repair. */
   turn: string
+  /** How the person let it start after a failure. */
+  way?: Way['mode']
   inputs: Record<string, { value?: unknown }>
   start: number
   end?: number
@@ -74,6 +78,7 @@ export function tell(story: Story, { cursor, time, event, changes, actions }: an
       model: operation.model,
       effort: operation.effort,
       turn: action.turn.type,
+      way: action.sessionMode,
       inputs: action.inputs ?? {},
       start: time
     })

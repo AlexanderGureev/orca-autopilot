@@ -68,9 +68,11 @@ export class SessionLog {
     const live = this.live?.id === one.id
     const all = entries(this.lines.filter((line) => line.status !== 'notApplicable'))
     const kept = fit(all)
-    // The exit code of a command says nothing that the mark does not.
-    const message = live || /^exit \d+$/.test(one.message ?? '') ? undefined : one.message?.trim()
-    const said = message && (all.some((entry) => 'text' in entry && entry.text.includes(message.slice(0, TEXT)))
+    const lost = all.some((entry) => entry.kind === 'notice' && entry.code === 'lost')
+    // The exit code of a command says nothing that the mark does not, and a lost session has its own notice.
+    const message = live || lost || /^exit \d+$/.test(one.message ?? '') ? undefined : one.message?.trim()
+    // The panel has its own words for a notice, so the reason inside one has not been said yet.
+    const said = message && (all.some((entry) => (entry.kind === 'message' || entry.kind === 'output') && entry.text.includes(message.slice(0, TEXT)))
       || about.outputs.some((output) => output.text?.trim() === message))
     return {
       node: this.key,
@@ -81,12 +83,13 @@ export class SessionLog {
       effort: one.effort,
       command: one.argv?.map((part) => (/\s/.test(part) ? `'${part}'` : part)).join(' ').slice(0, 300),
       message: said ? undefined : message?.slice(0, TEXT),
+      way: one.way,
       attempt: index,
       attempts: attempts.length,
       live,
       cut: this.lines.length >= LINES || kept.length < all.length,
       // What a step returned speaks for a program that printed nothing.
-      entries: message || about.outputs.length ? kept.filter((entry) => !(entry.kind === 'notice' && entry.code === 'empty')) : kept
+      entries: message || lost || about.outputs.length ? kept.filter((entry) => !(entry.kind === 'notice' && entry.code === 'empty')) : kept
     }
   }
 

@@ -138,6 +138,9 @@ main { flex: 1; min-height: 0; overflow: auto; padding: 12px 8px; }
 .merged .quiet { margin-top: 6px; }
 .card h2 { color: var(--strong); font-size: 14px; font-weight: 600; margin-bottom: 4px; }
 .card .text { font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
+.where { display: flex; justify-content: space-between; gap: 12px; color: var(--quiet); font-size: 12px; }
+.where span { min-width: 0; overflow-wrap: anywhere; }
+.where .link { flex: none; align-self: flex-start; padding: 0; font-size: 12px; }
 .card .quiet { color: var(--quiet); font-size: 12px; margin-top: 6px; overflow-wrap: anywhere; }
 .quiet { color: var(--quiet); font-size: 12px; }
 .bad { color: var(--orca-destructive, #dc2626); }
@@ -148,7 +151,23 @@ button.step:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-a
 .split { display: inline-flex; max-width: 100%; }
 .split .button:first-child { display: flex; align-items: center; gap: 5px; overflow: hidden; }
 .split .button:first-child:not(:last-child) { border-radius: 6px 0 0 6px; }
-.split .main .agent path { fill: currentColor; }
+.button.called { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; overflow: hidden; }
+.main .agent path { fill: currentColor; }
+
+/* The ways to run a failed step again. Each one is a decision, so it says what follows from it. */
+.ways { display: grid; gap: 6px; margin-top: 12px; }
+.way { display: flex; gap: 10px; width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 6px; background: none; text-align: left; }
+.way .glyph { flex: none; margin-top: 2px; }
+.way > span { min-width: 0; font-weight: 550; }
+.way small { display: block; margin-top: 1px; color: var(--quiet); font-size: 12px; font-weight: 400; line-height: 1.4; overflow-wrap: anywhere; }
+.way:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-accent-foreground, #171717); }
+.way.main { background: var(--fill); border-color: var(--fill); color: #fff; }
+.way.main:hover { background: var(--fill-over); }
+.way.main :is(small, .glyph) { color: rgb(255 255 255 / .85); }
+.way:disabled { opacity: .5; cursor: default; }
+.terms { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 10px; }
+.terms p.quiet { margin: 0; }
+.terms .button { flex: none; }
 .split .button + .button { border-radius: 0 6px 6px 0; margin-left: -1px; padding: 6px 8px; }
 .split .main + .main { border-left-color: rgb(255 255 255 / .3); }
 .group + .agents { margin: 0 8px 18px; }
@@ -164,6 +183,9 @@ button.step:hover { background: var(--orca-accent, #f0f0f0); color: var(--orca-a
   flex: 1; min-width: 0; padding: 6px 8px; font: inherit; color: inherit; border: 1px solid var(--line); border-radius: 6px;
   background: var(--surface); text-overflow: ellipsis;
 }
+.tuned { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 8px 8px 82px; }
+.tuned span { color: var(--quiet); font-size: 12px; }
+.tuned.bad { color: var(--signal); font-size: 12.5px; }
 .agents small { margin-left: auto; color: var(--quiet); font-size: 12px; }
 
 /* All projects: what needs the person is in full words, the rest steps back. */
@@ -210,6 +232,7 @@ details.outdated p { margin: 4px 0 0 16px; color: var(--quiet); font-size: 12.5p
 .package b { color: var(--signal); font-weight: 600; }
 .package + .group { margin-top: 12px; }
 .group + .group { margin-top: 6px; }
+.telegram-note + .group { margin-top: 18px; }
 .item.row { grid-template-columns: minmax(0, 1fr) auto; margin-bottom: 6px; }
 
 .item.flow { display: block; padding: 10px 8px; }

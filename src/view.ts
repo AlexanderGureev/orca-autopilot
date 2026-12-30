@@ -245,7 +245,7 @@ function approval(shown: any, summary: any, documents: Document[]): Omit<Questio
 export const gist = (shown: any): string => (shown.subject === ACCEPT || shown.retry ? '' : firstLine(shown.message))
 
 /** The path of a step without its task. */
-const stepOf = ({ nodeId, jobId }: any): string => String(nodeId ?? '').replace(`${jobId}/`, '')
+export const stepOf = ({ nodeId, jobId }: any): string => String(nodeId ?? '').replace(`${jobId}/`, '')
 
 export function question(shown: any, summary: any, documents: Document[] = []): Question {
   const job = summary.jobs.find((one: any) => one.jobId === shown.jobId)
@@ -304,9 +304,12 @@ export function row(line: any, summary: any, branch: string, merged: boolean | u
   }
 }
 
+/** What the summary does not tell about a failed step. */
+export type Failed = Omit<NonNullable<Run['failure']>, 'task' | 'node' | 'step'>
+
 export function run(
   summary: any,
-  extra: { story?: Story; arrange?: boolean; open?: Run['open']; question?: Question; failure?: Pick<NonNullable<Run['failure']>, 'reason' | 'again' | 'operation' | 'next'> }
+  extra: { story?: Story; arrange?: boolean; open?: Run['open']; question?: Question; failure?: Failed }
     & Partial<Pick<Result, 'merged' | 'folder' | 'obstacle'>>
 ): Run {
   const failed = summary.attention.find((one: any) => one.kind === 'failed')
@@ -334,10 +337,7 @@ export function run(
       task: job ? taskName(job) : failed.jobId,
       node: String(failed.nodeId ?? ''),
       step: stepOf(failed),
-      reason: extra.failure?.reason ?? '',
-      again: extra.failure?.again,
-      operation: extra.failure?.operation,
-      next: extra.failure?.next
+      ...(extra.failure ?? { reason: '' })
     },
     result: canTake(summary) ? {
       files: git.filesChanged,

@@ -8,7 +8,7 @@ import { type Project, type Run, short } from './runs.ts'
 import { canTake, type Document, resultName, versionName } from './view.ts'
 
 const git = (cwd: string, ...args: string[]) => exec('git', args, { cwd }).then((reply) => reply.toString().trim())
-const contains = (cwd: string, sha: string, ref: string) =>
+export const contains = (cwd: string, sha: string, ref: string) =>
   git(cwd, 'merge-base', '--is-ancestor', sha, ref).then(() => true, () => false)
 
 export type Tips = Map<string, string>

@@ -1,5 +1,5 @@
 // Draws the view the worker sends. Autopilot decides what is possible; the panel only offers it.
-import type { Act, Agents, Board, Calm, Choice, Crew, Entry, Field, Flow, Hand, Item, Kind, Mark, Need, Output, Package, Packages, Part, Post, Question, Row, Run, Session, StepRow, Take, Task, Tuning, View, Work } from './protocol.ts'
+import type { Act, Agents, Board, Bots, Calm, Choice, Crew, Entry, Field, Flow, Hand, Item, Kind, Mark, Need, Output, Package, Packages, Part, Post, Question, Row, Run, Session, StepRow, Take, Task, Tuning, View, Way, Work } from './protocol.ts'
 import { esc, firstLine, folded } from './markdown.ts'
 import { logo } from './logo.ts'
 import { agentMark } from './marks.ts'
@@ -20,6 +20,8 @@ let saved = 'auto'
 
 let view: View | undefined
 let mode: Mode = { name: 'run' }
+let telegram: Bots | undefined
+let tested = false
 let agents: Agents = { list: [] }
 let tuning: Tuning | undefined
 let choosing = false
@@ -60,6 +62,8 @@ const glyphs = {
   settings: '<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 4.2h5.4M11 4.2h1M2 9.8h1M6.6 9.8H12"/><circle cx="9.2" cy="4.2" r="1.8"/><circle cx="4.8" cy="9.8" r="1.8"/></g>',
   back: '<path d="M8.8 3 4.8 7l4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
   copy: '<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="4.7" y="4.7" width="7.3" height="7.3" rx="1.6"/><path d="M9.3 2.6A1.6 1.6 0 0 0 7.9 2H3.6A1.6 1.6 0 0 0 2 3.6v4.3c0 .6.3 1.1.7 1.4"/></g>',
+  same: '<path d="M2 4a1.8 1.8 0 0 1 1.8-1.8h6.4A1.8 1.8 0 0 1 12 4v3.8a1.8 1.8 0 0 1-1.8 1.8H6.6l-2.8 2.2V9.6A1.8 1.8 0 0 1 2 7.8zM4.7 5.9h4.4M7.5 4.2l1.7 1.7-1.7 1.7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>',
+  fresh: '<path d="M2 4a1.8 1.8 0 0 1 1.8-1.8h6.4A1.8 1.8 0 0 1 12 4v3.8a1.8 1.8 0 0 1-1.8 1.8H6.6l-2.8 2.2V9.6A1.8 1.8 0 0 1 2 7.8zM7 4.1v3.6M5.2 5.9h3.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>',
   tick: '<path d="m2.5 7.5 3 3 6-7" fill="none" stroke="var(--good)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
   chat: '<path d="M2 4a1.8 1.8 0 0 1 1.8-1.8h6.4A1.8 1.8 0 0 1 12 4v3.8a1.8 1.8 0 0 1-1.8 1.8H6.6l-2.8 2.2V9.6A1.8 1.8 0 0 1 2 7.8z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>',
   more: '<circle cx="2.8" cy="7" r="1.25"/><circle cx="7" cy="7" r="1.25"/><circle cx="11.2" cy="7" r="1.25"/>',
@@ -147,6 +151,21 @@ function tuningRows(): string {
     + (model?.efforts.length ? select('effort', words.effort, tuning.effort, model.efforts) : '')
 }
 
+function telegramSettings(): string {
+  if (!telegram) return ''
+  const { list, chosen, problem } = telegram
+  const text = words.telegram
+  const current = list.find((one) => one.id === chosen)
+  const options = [{ id: '', name: text.off }, ...list]
+  if (chosen && !current) options.push({ id: chosen, name: chosen })
+  return `<p class="group">${text.label}</p>
+    <label class="tune"><span>${text.bot}</span><select data-bot${pending ? ' disabled' : ''}>${options.map((one) =>
+      `<option value="${esc(one.id)}"${one.id === chosen ? ' selected' : ''}>${esc(one.name)}</option>`).join('')}</select></label>
+    ${problem || (!current?.ready && (chosen || !list.length)) ? `<p class="tuned bad">${esc(problem || text.connect)}</p>` : ''}
+    ${chosen ? `<div class="tuned">${button('telegram-test', text.test)}${tested ? `<span>${text.sent}</span>` : ''}</div>` : ''}
+    <p class="group telegram-note">${text.note}</p>`
+}
+
 function settings(): string {
   const languages = [['auto', words.asInOrca], ['en', 'English'], ['ru', 'Русский']]
   // Most projects have no packages, and then there is nothing to say about them.
@@ -154,6 +173,7 @@ function settings(): string {
     ? `<button type="button" class="item row" data-act="packages"><span class="name">${words.packages}</span><span class="at">${packages.unsynced ? words.packageChange.added : packages.list.length}</span></button>` : ''
   return `${own}<p class="group">${words.language}</p><div class="agents">${languages.map(([id, name]) =>
       `<button type="button" data-language="${id}" aria-pressed="${id === saved}"><span>${name}</span></button>`).join('')}</div>
+    ${telegramSettings()}
     ${agents.list.length ? `<p class="group">${words.agent}</p><div class="agents">${agentRows()}</div>${tuningRows()}<p class="group">${words.agentNote}</p>` : ''}`
 }
 
@@ -294,7 +314,7 @@ function head(): string {
 
 function sessionHead(one: Session): string {
   const many = one.attempts > 1
-    ? `<div class="totals"><span>${words.attempt(one.attempt + 1, one.attempts)}</span><span class="turns">${
+    ? `<div class="totals"><span>${words.attempt(one.attempt + 1, one.attempts)}${one.way ? ` · ${words.wayTaken[one.way]}` : ''}</span><span class="turns">${
         icon('attempt-back', 'back', words.previous, one.attempt === 0)}${icon('attempt-next', 'next', words.following, one.attempt === one.attempts - 1)}</span></div>`
     : ''
   const model = [one.model, one.effort].filter(Boolean).join(' · ')
@@ -371,14 +391,38 @@ function refusal(): string {
 }
 
 /** Runs a failed step again. Another agent can take it over: the choice is right beside. */
-function againButton({ again, step, operation, next }: NonNullable<Run['failure']>, act: 'again' | 'again-now', main = false): string {
+function againButton({ again, step, operation, next }: NonNullable<Run['failure']>): string {
   if (!again) return ''
-  if (!next || view?.starting) return driver(act, words.again, main)
-  const kind = `button${main ? ' main' : ''}`
-  const start = `<button type="button" class="${kind}" data-act="${act}"${pending ? ' disabled' : ''}>${words.again}: ${agentMark(next.executor)}${esc(next.name)}</button>`
+  if (!next || view?.starting) return driver('again', words.again)
   const other = words.changeAgent(step, next.name)
-  return `<span class="split">${start}${operation && act === 'again'
-    ? `<button type="button" class="${kind}" data-post="${esc(operation)}" data-at="card" aria-label="${esc(other)}" title="${esc(other)}" aria-expanded="${isPicking(operation, 'card')}">${arrow}</button>` : ''}</span>`
+  return `<span class="split">${agentAct('again', words.again, next)}${operation
+    ? `<button type="button" class="button" data-post="${esc(operation)}" data-at="card" aria-label="${esc(other)}" title="${esc(other)}" aria-expanded="${isPicking(operation, 'card')}">${arrow}</button>` : ''}</span>`
+}
+/** A button that calls an agent, with the mark of that agent. */
+const agentAct = (act: string, label: string, { name, executor }: Pick<Hand, 'name' | 'executor'>, main = false) =>
+  `<button type="button" class="button called${main ? ' main' : ''}" data-act="${act}"${pending ? ' disabled' : ''}>${pending === act ? words.starting : `${label}: ${agentMark(executor)}${esc(name)}`}</button>`
+
+/**
+ * What a new start costs, and how it can go. With a choice every way is a button of its own, so the
+ * decision is one press.
+ */
+function againWays({ step, again, lost, wakes, next }: NonNullable<Run['failure']>): string {
+  const ways = Array.isArray(again) ? again : []
+  const cancel = button('cancel', words.cancel)
+  const risk = [words.mayRepeat, wakes && words.alsoWakes].filter(Boolean).join(' ')
+  const [only] = ways
+  if (!next || !only?.mode) {
+    const start = next ? agentAct('again-now', words.again, next, true) : button('again-now', words.again, true)
+    return `<p class="quiet">${esc(words.confirmAgain(step))} ${risk}</p><div class="actions">${start}${cancel}</div>`
+  }
+  if (ways.length === 1) {
+    // The card has already said that the session is gone.
+    const why = only.mode === 'new' && !lost ? words.onlyNew(next.name) : `${words.wayHint[only.mode](next.name)}.`
+    return `<p class="quiet">${esc(why)} ${risk}</p><div class="actions">${agentAct(`way-${only.mode}`, words.way[only.mode], next, true)}${cancel}</div>`
+  }
+  const row = ({ mode }: Way, index: number) => `<button type="button" class="way${index ? '' : ' main'}" data-act="way-${mode}"${pending ? ' disabled' : ''}>${
+    glyph(mode === 'new' ? 'fresh' : 'same')}<span>${pending === `way-${mode}` ? words.starting : words.way[mode!]}<small>${esc(words.wayHint[mode!](next.name))}</small></span></button>`
+  return `<div class="ways" role="group" aria-label="${esc(words.confirmAgain(step))}">${ways.map(row).join('')}</div><div class="terms"><p class="quiet">${risk}</p>${cancel}</div>`
 }
 
 /** Starts a driver. It takes a moment to show itself, and until then there is nothing to press. */
@@ -393,13 +437,13 @@ function about(run: Run | undefined): string {
     return `<button type="button" class="task alert" data-act="ask">${mark('ask')}<span class="name">${esc(short(task))}<small class="gist">${esc(gist)}</small></span></button>`
   }
   if (run.failure && run.phase !== 'done' && run.phase !== 'cancelled') {
-    const { task, step, reason, operation } = run.failure
-    const actions = confirming === 'again'
-      ? `<p class="quiet">${esc(words.confirmAgain(step))}</p><div class="actions">${againButton(run.failure, 'again-now', true)}${button('cancel', words.cancel)}</div>`
-      : `<div class="actions">${agentButton(words.explain, true)}${againButton(run.failure, 'again')}</div>${
+    const { task, step, reason, operation, again, lost, log } = run.failure
+    const actions = confirming === 'again' && again ? againWays(run.failure)
+      : `<div class="actions">${agentButton(words.explain, true)}${againButton(run.failure)}</div>${
         operation && isPicking(operation, 'card') ? chooser(operation) : ''}`
-    return `<section class="card fail"><h2>${esc(words.stepFailed(step))}</h2><p class="quiet">${esc(short(task))}</p>${
-      reason && folded(reason, 'reason', words.readMore, 240)}${actions}</section>`
+    return `<section class="card fail"><h2>${esc(words.stepFailed(step))}</h2><div class="where"><span>${esc(short(task))}</span>${
+      log ? `<button type="button" class="link" data-act="diagnose">${words.diagnose}</button>` : ''}</div>${
+      lost ? `<div class="md"><p>${words.lostSession}</p></div>` : reason && folded(reason, 'reason', words.readMore, 240)}${actions}</section>`
   }
   if (run.cut) {
     const steps = run.cut.map(({ task, step }) => [short(task), step].filter(Boolean).join(' '))
@@ -1035,6 +1079,8 @@ function show(next: View): void {
   // The list of tasks to add belongs to the project it was read from.
   if (next.id !== view?.id || !!next.board !== !!view?.board) mode = { name: next.board ? 'board' : 'run' }
   if ((mode.name === 'ask' && !next.run?.question) || (mode.name === 'session' && !next.run)) mode = { name: 'run' }
+  if (termsOf(next) !== termsOf(view)) offeredAt = performance.now()
+  if (confirming === 'again' && !next.run?.failure?.again) confirming = ''
   arranged(next.run)
   notice(next)
   view = next
@@ -1173,8 +1219,23 @@ async function press(name: string): Promise<void> {
       picking &&= { ...picking, at: 'crew' }
       document.querySelector('main')!.scrollTo(0, 0)
       return void readCrew()
+    case 'telegram-test': {
+      tested = !!(await ask(name, () => request('bots.test', undefined, slow)))
+      if (tested) telegram = await request('bots.get').catch(() => telegram)
+      return draw()
+    }
     case 'settings':
       note = ''
+      tested = false
+      void request('bots.get').then((value) => {
+        telegram = value
+        if (mode.name === 'settings') draw()
+      }).catch((error) => {
+        if (mode.name === 'settings') {
+          note = String(error.message)
+          draw()
+        }
+      })
       mode = { name: 'settings' }
       draw()
       if (!view?.board && view?.id) void readPackages()
@@ -1225,18 +1286,25 @@ async function press(name: string): Promise<void> {
       // A folder opened for the review still has to go, and that is offered here.
       if (merged && view?.tour && !view.run?.result?.folder) await go(() => request('board.open', { open: true }, slow))
       return
-    case 'again': {
-      const offer = await ask(name, () => request('run.offer', { ...shown(), node: view!.run!.failure!.node }))
-      if (!offer || 'ok' in offer) return
-      token = offer.token
+    case 'again':
       confirming = 'again'
+      picking = undefined
+      offeredAt = performance.now()
+      note = ''
       return draw()
-    }
     case 'again-now':
-      const again = await ask(name, () => request('run.again', { ...shown(), node: view!.run!.failure!.node, ...(token && { token }) }))
+    case 'way-continue':
+    case 'way-new': {
+      const { node, again } = view!.run!.failure!
+      if (performance.now() - offeredAt < SETTLE) return
+      const way = Array.isArray(again) ? again.find((one) => name === `way-${one.mode}`) ?? again[0] : undefined
+      // After a refusal the ways stay on screen: Autopilot has read them anew, and the person decides again.
+      if (!(await ask(name, () => request('run.again', { ...shown(), node, ...(way && { token: way.token }) })))) return
       confirming = ''
       draw()
-      return again && onward(tour)
+      return onward(tour)
+    }
+    case 'diagnose': return openSession()
     case 'copy': return copy()
     case 'save': {
       if (mode.name !== 'file' || !mode.bytes) return
@@ -1292,8 +1360,13 @@ async function go(work: () => Promise<View | { ok: false; code: string; message:
 /** From the board one settles things in a row. */
 const onward = async (tour: boolean): Promise<void> => (tour ? go(() => request('board.next', undefined, slow)) : undefined)
 
-/** The terms of a retry the person is looking at. */
-let token: string | undefined
+/**
+ * When the ways to run a step again came on screen or changed. The second half of a double press, or a
+ * press meant for what stood there before, is no choice.
+ */
+let offeredAt = 0
+const SETTLE = 500
+const termsOf = (one: View | undefined) => JSON.stringify([one?.run?.id, one?.run?.failure], (key, value) => (key === 'token' ? undefined : value))
 
 async function copy(): Promise<void> {
   const node = mode.name === 'session' ? view!.session!.node : undefined
@@ -1470,12 +1543,13 @@ async function keepAgent(operation: string, keep: boolean): Promise<void> {
   draw()
 }
 
-async function openSession(node: string): Promise<void> {
+/** Without a node it is the attempt that has failed. */
+async function openSession(node?: string): Promise<void> {
   mode = { name: 'session' }
   if (view) view.session = undefined
   choosing = false
   draw()
-  const reply = await request('session.open', { ...shown(), node }).catch((error) => ({ ok: false as const, code: 'failed', message: error.message }))
+  const reply = await request('session.open', { ...shown(), ...(node !== undefined && { node }) }).catch((error) => ({ ok: false as const, code: 'failed', message: error.message }))
   if (reply.ok) return
   note = explain(reply)
   mode = { name: 'run' }
@@ -1537,6 +1611,15 @@ document.addEventListener('input', (event) => {
 })
 document.addEventListener('change', (event) => {
   const target = event.target
+  if (target instanceof HTMLSelectElement && target.hasAttribute('data-bot')) {
+    const id = target.value
+    tested = false
+    void ask('telegram', () => request('bots.choose', { id })).then((value) => {
+      if (value) telegram = id ? value : { chosen: '', list: telegram?.list ?? [] }
+      draw()
+    })
+    return
+  }
   if (target instanceof HTMLInputElement && target.dataset.keep) return void keepAgent(target.dataset.keep, target.checked)
   if (target instanceof HTMLSelectElement && target.dataset.power) {
     const { agent, model, effort } = crew!.posts.find((one) => one.operation === picking!.operation)!.choice!
@@ -1590,7 +1673,7 @@ document.addEventListener('keydown', (event) => {
   } else if (picking) {
     picking = undefined
     draw()
-  } else if (confirming) void press('cancel')
+  } else if (confirming && mode.name === 'run') void press('cancel')
   else if (mode.name === 'runs') void press('runs-close')
   else if (mode.name === 'add') void press('back')
   else if (mode.name === 'flow') void press('flow-back')

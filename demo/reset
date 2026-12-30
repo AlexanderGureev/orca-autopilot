@@ -1,7 +1,8 @@
 #!/bin/sh
 # Creates the demo shop anew and fills its queue. Nothing runs yet.
 #   demo/reset [--force] [TASK...]
-# DEMO_PACE scales the pauses of the stand-in agents, DEMO_FAIL names a step that fails and
+# DEMO_PACE scales the pauses of the stand-in agents. DEMO_FAIL names a step that fails: 'impl' reports
+# a failure, 'impl limit' hits the limit of the provider, and 'impl lost' cannot be continued after that.
 # DEMO_LANG=ru lets them speak Russian in the pictures for the README of Autopilot. DEMO_EXTRA=1 adds
 # a second source of tasks and four packages: two have a new version, one has none and one is pinned. AUTOPILOT_BIN is the build
 # of Autopilot for this shop, the installed one by default.

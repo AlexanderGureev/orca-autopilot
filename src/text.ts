@@ -33,6 +33,8 @@ function when(at: number, locale: string, now = Date.now()): string {
   return new Date(at).toLocaleDateString(locale, { day: 'numeric', month: 'short', year })
 }
 
+const eitherOf = (names: string[], or: string) => [names.slice(0, -1).join(', '), names.at(-1)].filter(Boolean).join(` ${or} `)
+
 const en = {
   noProject: ['No Autopilot here yet', 'Add an autopilot.toml file to the root of the project, and its tasks will show up here.'],
   empty: ['The queue is empty', 'Add tasks and they will show up here.'],
@@ -77,7 +79,18 @@ const en = {
   discuss: 'Discuss',
   explain: 'Look into it',
   again: 'Run again',
-  confirmAgain: (step: string) => `Run the step ${step} again? Its costs and effects may repeat.`,
+  confirmAgain: (step: string) => `Run the step ${step} again?`,
+  mayRepeat: 'Costs and external effects may repeat.',
+  alsoWakes: 'The rest of the run goes on too.',
+  way: { continue: 'Continue session', new: 'New session' },
+  wayHint: {
+    continue: (agent: string) => `Picks up where it stopped, if ${agent} still has the conversation`,
+    new: (agent: string) => `${agent} starts afresh. Files, remarks and your answers stay`
+  },
+  wayTaken: { continue: 'same session', new: 'new session' },
+  onlyNew: (agent: string) => `The old session cannot be continued. ${agent} will start a new one, and the files, remarks and your answers stay.`,
+  lostSession: 'The provider no longer has this session, so it could not be continued.',
+  diagnose: 'Diagnostics',
   copy: 'Copy the run for an agent',
   copyStep: 'Copy the step for an agent',
   copied: 'Copied',
@@ -102,6 +115,31 @@ const en = {
   byDefault: 'default in Orca',
   toQueue: 'Queue',
   settings: 'Settings',
+  telegram: {
+    label: 'Telegram', bot: 'Orca bot', off: 'Off', test: 'Send a test', sent: 'Sent. Check the chat with the bot.',
+    note: 'Questions, decisions, errors and results of all local projects go to the owner of the bot. Reply there, and the bot does the rest. Messages can include private text.',
+    connect: 'Choose an active local bot with only Telegram connected. Send it a private message first.',
+    unconfirmed: 'Orca did not confirm the Telegram queue. Check your bot and its connectors.',
+    sample: '✅ **Autopilot is connected**\n\nQuestions, decisions and results will come here. Reply to a message to answer it, or just ask what is going on.',
+    question: '🟠 Question', approval: '🟠 Your decision', failed: '🔴 Failed', blocked: '🟠 Needs attention',
+    lost: '⚠️ Waiting to be continued', succeeded: '✅ Done',
+    criteria: 'Does the result meet the criteria?',
+    noCriteria: (numbers: string) => `Does the result meet the criteria (${numbers})? Their text could not be read here, ask the bot to show it.`,
+    checked: (names: string) => `checks passed: ${names}`,
+    version: (sha: string) => `version ${sha}`,
+    repeat: (step: string) => `The step ${step} was cut off, and nobody knows what it has done. Run it again? Its costs and effects may repeat.`,
+    cut: (steps: string[]) => `Cut off, will start anew:\n${steps.map((one) => `- ${one}`).join('\n')}`,
+    merged: (branch: string) => `already in ${branch}`,
+    unmerged: (branch: string) => `not in ${branch} yet`,
+    answer: 'Reply to this message. The agent gets your answer, and the run continues.',
+    decide: 'Reply “accept” or “reject”. You can ask to see the changes first.',
+    ways: { continue: '“continue session”', new: '“new session”', again: '“again”', other: '“give it to another agent”' },
+    choose: (replies: string[]) => `Reply ${eitherOf(replies, 'or')}, or ask what happened.`,
+    noSession: 'The old session cannot be continued.',
+    help: 'Reply to ask what happened and what can be done.',
+    go: 'Reply “continue”.',
+    merge: 'Reply “merge” to bring the result into the branch.'
+  },
   language: 'Language',
   asInOrca: 'As in Orca',
   agent: 'Agent to discuss with',
@@ -123,6 +161,7 @@ const en = {
   silent: 'Nothing here yet.',
   notices: {
     rejected: 'The result was not accepted', failed: 'The step ended with an error', unstarted: 'The program did not start',
+    lost: 'The provider no longer has this session',
     empty: 'No messages', gap: 'A part of the log is lost'
   } as Record<string, string>,
   question: 'question',
@@ -262,12 +301,12 @@ const en = {
     moved: 'The run has changed meanwhile. Check the screen and repeat.',
     version_conflict: 'The run is changing right now. Check the screen and repeat.',
     begun: 'This task has already started, so its place cannot change.',
-    oldSources: 'This project has several sources of tasks, and choosing one needs a newer Autopilot. Run ap update.',
     oldSync: 'Checking for updates needs a newer Autopilot. Run ap update.',
     unsynced: 'The packages of the project are not installed or have changed. Open Settings, then Packages.',
     noStart: 'The run has not shown up yet. Look for it in the list of runs before you start another one.',
     clipboard: 'The clipboard is not available.',
-    no_file: 'Autopilot no longer keeps this file.'
+    no_file: 'Autopilot no longer keeps this file.',
+    noLog: 'This step has left no log.'
   } as Record<string, string>,
 
   bar: {
@@ -345,7 +384,18 @@ const ru: Words = {
   discuss: 'Обсудить',
   explain: 'Разобраться',
   again: 'Повторить',
-  confirmAgain: (step) => `Повторить шаг ${step}? Расходы и внешние действия могут повториться.`,
+  confirmAgain: (step) => `Повторить шаг ${step}?`,
+  mayRepeat: 'Расходы и внешние действия могут повториться.',
+  alsoWakes: 'Вместе с шагом продолжится и весь запуск.',
+  way: { continue: 'Продолжить сессию', new: 'Новая сессия' },
+  wayHint: {
+    continue: (agent) => `С того же места, если у ${agent} сохранился разговор`,
+    new: (agent) => `${agent} начнёт с чистого листа. Файлы, замечания и ваши ответы останутся`
+  },
+  wayTaken: { continue: 'та же сессия', new: 'новая сессия' },
+  onlyNew: (agent) => `Продолжить прежнюю сессию нельзя. ${agent} начнёт новую, а файлы, замечания и ваши ответы останутся.`,
+  lostSession: 'Сессия не сохранилась, поэтому продолжить её не удалось.',
+  diagnose: 'Диагностика',
   copy: 'Скопировать запуск для агента',
   copyStep: 'Скопировать шаг для агента',
   copied: 'Скопировано',
@@ -370,6 +420,31 @@ const ru: Words = {
   byDefault: 'по умолчанию в Orca',
   toQueue: 'Очередь',
   settings: 'Настройки',
+  telegram: {
+    label: 'Telegram', bot: 'Бот Orca', off: 'Выключен', test: 'Отправить тест', sent: 'Отправлено. Проверьте чат с ботом.',
+    note: 'Владельцу бота придут вопросы, решения, ошибки и итоги всех локальных проектов. Ответьте там, остальное сделает бот. В тексте могут быть личные данные.',
+    connect: 'Выберите активного локального бота только с Telegram. Сначала напишите ему в личный чат.',
+    unconfirmed: 'Orca не подтвердила отправку в Telegram. Проверьте бота и его подключения.',
+    sample: '✅ **Autopilot подключён**\n\nСюда будут приходить вопросы, решения и итоги. Ответьте на сообщение или просто спросите, что сейчас происходит.',
+    question: '🟠 Вопрос', approval: '🟠 Нужно решение', failed: '🔴 Ошибка', blocked: '🟠 Нужно вмешательство',
+    lost: '⚠️ Ждёт продолжения', succeeded: '✅ Готово',
+    criteria: 'Результат соответствует критериям?',
+    noCriteria: (numbers) => `Результат соответствует критериям (${numbers})? Их текст не удалось прочитать, попросите бота показать.`,
+    checked: (names) => `проверки пройдены: ${names}`,
+    version: (sha) => `версия ${sha}`,
+    repeat: (step) => `Шаг ${step} оборвался, и неизвестно, что он успел сделать. Запустить снова? Расходы и действия могут повториться.`,
+    cut: (steps) => `Оборвались и начнутся заново:\n${steps.map((one) => `- ${one}`).join('\n')}`,
+    merged: (branch) => `уже в ${branch}`,
+    unmerged: (branch) => `ещё не в ${branch}`,
+    answer: 'Ответьте на это сообщение. Агент получит ответ, и запуск продолжится.',
+    decide: 'Ответьте «принять» или «отклонить». Сначала можно попросить показать изменения.',
+    ways: { continue: '«продолжи сессию»', new: '«новая сессия»', again: '«повтори»', other: '«отдай другому агенту»' },
+    choose: (replies) => `Ответьте ${eitherOf(replies, 'или')} либо спросите, что случилось.`,
+    noSession: 'Прежнюю сессию продолжить нельзя.',
+    help: 'Ответьте, чтобы узнать, что случилось и что можно сделать.',
+    go: 'Ответьте «продолжи».',
+    merge: 'Ответьте «слей», чтобы перенести результат в ветку.'
+  },
   language: 'Язык',
   asInOrca: 'Как в Orca',
   agent: 'Агент для обсуждений',
@@ -395,6 +470,7 @@ const ru: Words = {
   silent: 'Здесь пока ничего нет.',
   notices: {
     rejected: 'Результат не принят', failed: 'Шаг завершился ошибкой', unstarted: 'Программа не запустилась',
+    lost: 'Сессия не сохранилась',
     empty: 'Сообщений нет', gap: 'Часть журнала потеряна'
   },
   question: 'вопрос',
@@ -538,12 +614,12 @@ const ru: Words = {
     moved: 'Запуск за это время сменился. Проверьте экран и повторите.',
     version_conflict: 'Запуск прямо сейчас меняется. Проверьте экран и повторите.',
     begun: 'Задача уже началась, поэтому её место не изменить.',
-    oldSources: 'В проекте несколько источников задач, а выбирать их умеет Autopilot новее. Выполните ap update.',
     oldSync: 'Проверять обновления умеет Autopilot новее. Выполните ap update.',
     unsynced: 'Пакеты проекта не установлены или изменились. Откройте «Настройки», затем «Пакеты».',
     noStart: 'Запуск пока не появился. Прежде чем запускать снова, поищите его в списке запусков.',
     clipboard: 'Буфер обмена недоступен.',
-    no_file: 'Autopilot больше не хранит этот файл.'
+    no_file: 'Autopilot больше не хранит этот файл.',
+    noLog: 'У этого шага нет журнала.'
   },
 
   bar: {

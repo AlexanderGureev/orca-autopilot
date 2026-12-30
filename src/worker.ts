@@ -6,15 +6,17 @@ import { board, need, type Place, places, take, type Want, wants, work } from '.
 import { brief } from './brief.ts'
 import { CrewChoice, isEmpty, isOpen } from './crew.ts'
 import { AgentChoice, orcaCli, toClipboard } from './cli.ts'
+import { readFailure } from './failure.ts'
 import { flowArgs, flows, preview, type Values } from './flows.ts'
+import { bots, Notifications, post } from './notifications.ts'
 import { installed, isUnsynced, update, updates } from './packages.ts'
 import { graph, type Graph } from './graph.ts'
-import type { Board, Failure, Hand, Item, Packages, Question, Reply, Row, Run as RunView, Session, Target, View } from './protocol.ts'
+import type { Board, Failure, Item, Packages, Question, Reply, Row, Run as RunView, Session, Target, View } from './protocol.ts'
 import { documents, folders, isMerged, merge, obstacle, openFolder, readFile, readObject, resultOf, spent, tidy, tips, type Version, versionOf } from './results.ts'
 import { asks, current, Follower, type Project, type Run, short, shown } from './runs.ts'
 import { SessionLog } from './sessions.ts'
 import { language, speak } from './text.ts'
-import { activeTask, canTake, cut, documentNames, gist, hasResult, outputs, phase, question, questions, row, run as viewOf, tasks, taskName, taskOutputs, taskTitle, title } from './view.ts'
+import { activeTask, canTake, cut, documentNames, type Failed, gist, hasResult, outputs, phase, question, questions, row, run as viewOf, tasks, taskName, taskOutputs, taskTitle, title } from './view.ts'
 
 const HOLD_MS = 100_000
 const HOLD_GAP_MS = 2_000
@@ -65,7 +67,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   const said = new Map<string, { kind: string; text: string }>()
   let session: SessionLog | undefined
   let details: { job: string; cursor: number; data: any } | undefined
-  let failed: { step: string; reason: string; again?: 'resume' | 'retry'; operation?: string; next?: Pick<Hand, 'name' | 'executor'> } | undefined
+  /** The failure on screen, read once for every version of the run. */
+  let failed: { version: string; job: string; attempt?: string; shown: Failed } | undefined
   let shape: Graph = { rows: [], logs: new Map() }
   let posted = ''
   let latest: View | undefined
@@ -77,13 +80,32 @@ export default function activate(orca: OrcaWorkerApi): void {
   let closed = false
   const stopping = new AbortController()
 
-  const runs = new Follower(orca, () => void refresh(), (project) =>
+  const runs = new Follower(orca, (project) => {
+    if (project) alerts.observe(project)
+    void refresh()
+  }, (project) =>
     !holds ? undefined : boarding ? 'board' : project.id !== (away ?? focused) ? undefined : listing ? 'list' : 'run', settle)
   const crew = new CrewChoice(orca.settings, () => ap)
   const agents = new AgentChoice(orca.settings)
   const inFocus = () => runs.projects.get(away ?? focused ?? '')
   const log = (what: string, error: unknown) =>
     orca.log(`${what}: ${error instanceof Error ? error.message : String(error)}`)
+
+  let bot = ''
+  let rediscover: ReturnType<typeof setInterval> | undefined
+  const alerts = new Notifications(orca.storage, () => words, () => ap,
+    (project, run) => runs.starting(project, run), (message) => log('Telegram', message))
+
+  function notify(id: string): void {
+    clearInterval(rediscover)
+    bot = id
+    alerts.select(id)
+    if (bot) {
+      // A new project or its autopilot.toml can appear while the panel stays closed.
+      rediscover = setInterval(() => void runs.discover().catch((error) => log('projects', error)), 30_000)
+      for (const project of runs.projects.values()) void runs.check(project)
+    }
+  }
 
   async function focus(context: { workspaceId?: string; branch: string; displayName: string } | null) {
     await runs.discover()
@@ -303,17 +325,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   }
 
-  /** Why the run has stopped and whether Autopilot lets the step run again. */
+  /** Why the run has stopped and how Autopilot lets the step run again. */
   async function failureOf(project: Project, run: Run): Promise<typeof failed> {
-    const node = run.summary.attention.find((one: any) => one.kind === 'failed')?.nodeId
-    if (!node || run.row.closed) return undefined
-    const step = `${run.id}/${node}/${run.summary.cursor}/${run.summary.live}`
-    if (failed?.step === step) return failed
-    const { result, nextRead, nextStep, nodes } = await call(ap, project.path, ['inspect', '--run', run.id, '--', node])
-    const again = nextRead?.[0] === 'retry' ? 'retry' : nextStep?.[0] === 'resume' && !run.summary.live ? 'resume' : undefined
-    // Only a call of an agent is retried on terms, so only then another agent helps.
-    const { planned, nextAgent } = (again === 'retry' && nodes?.[node]) || {}
-    return { step, reason: String(result?.reason ?? ''), again, operation: planned?.agentCall?.operation, next: nextAgent && { name: nextAgent.name, executor: nextAgent.executor } }
+    const issue = run.summary.attention.find((one: any) => one.kind === 'failed')
+    if (!issue?.nodeId || run.row.closed) return undefined
+    const version = `${run.id}/${issue.nodeId}/${run.summary.cursor}/${run.summary.live}`
+    if (failed?.version === version) return failed
+    const { attempt, ...shown } = await readFailure(ap, project.path, run.summary, issue, log)
+    const known = attempt !== undefined && run.story.attempts.has(attempt) && !/(^|\/)@/.test(issue.nodeId)
+    return { version, job: issue.jobId, attempt, shown: { ...shown, log: known || undefined } }
   }
 
   async function shapeOf(project: Project, run: Run, at: Map<string, string>): Promise<RunView> {
@@ -354,7 +374,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       // ap move and ap remove work on the open queue of the branch and on no other.
       arrange: run === current(project) && !run.row.closed && !!summary.queueWorkspace && phase(summary) !== 'stopping',
       question: asked?.question,
-      failure: failed,
+      failure: failed?.shown,
       merged,
       folder: !opened.length ? undefined : clean.every(Boolean) ? 'clean' : 'changed',
       obstacle: canTake(summary) && !merged ? await obstacle(project, run, at) : undefined,
@@ -573,6 +593,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     const project = aimed(target)
     const run = project && shown(project)
     if (!run?.summary || project !== inFocus()) return moved()
+    if (node === undefined) {
+      if (!failed) return moved()
+      // The steps of its task are known only once the task is open.
+      chosen = { run: run.id, task: failed.job }
+      const { attempt: id } = failed
+      await refresh()
+      const [key, attempts] = [...shape.logs].find(([, all]) => all.some((one) => one.id === id)) ?? []
+      if (!key) return refuse('noLog', 'The attempt has no log')
+      node = key
+      attempt = attempts!.findIndex((one) => one.id === id)
+    }
     if (session?.run !== run.id || session.key !== node) {
       closeSession()
       session = new SessionLog(run.id, node, () => void refresh())
@@ -612,23 +643,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('run.start', (target) => act(target, (project, run) => launch(project, run, ['run'])))
   orca.panels.handle('run.screen', (target) => act(target, screen))
 
-  orca.panels.handle('run.offer', async ({ node, ...target }) => {
-    const project = aimed(target)
-    const run = project && shown(project)
-    if (!run?.summary) return moved()
-    try {
-      if (failed?.again !== 'retry') return {}
-      const { confirmation } = await call(ap, project!.path, ['retry', '--run', run.id, '--', node])
-      return { token: confirmation }
-    } catch (error) {
-      return failure(error)
-    }
-  })
   orca.panels.handle('run.again', ({ node, token, ...target }) =>
     act(target, async (project, run) => {
       if (!token) return resume(project, run)
       const args = ['retry', '--run', run.id, '--confirm', token]
       const [want] = wanted({ project, run })
+      // Somebody may have moved the run on since, and only a driver should look like one.
+      if (!run.summary.live) await runs.status(project, run)
       if (run.summary.live) {
         await call(ap, project.path, [...args, '--', node])
         if (want) answered.add(want.key)
@@ -701,6 +722,35 @@ export default function activate(orca: OrcaWorkerApi): void {
     crewOf(target, (project, run) => crew.keep(project, run, operation, keep)))
   orca.panels.handle('crew.models', async ({ executor }) => plain(await agents.models(executor)))
 
+  orca.panels.handle('bots.get', async () => {
+    try {
+      return { ...await bots(bot), problem: alerts.problem }
+    } catch (error) {
+      // Even with no working CLI the person can turn alerts off.
+      return { chosen: bot, list: [], problem: failure(error).message }
+    }
+  })
+  orca.panels.handle('bots.choose', async ({ id }) => {
+    try {
+      const choices = id ? await bots(id) : { chosen: '', list: [] }
+      if (id && !choices.list.some((one) => one.id === id)) return refuse('bot', words.telegram.connect)
+      await orca.settings.set('telegramBot', id)
+      notify(id)
+      return choices
+    } catch (error) {
+      return failure(error)
+    }
+  })
+  orca.panels.handle('bots.test', async () => {
+    try {
+      await post(bot, words.telegram.sample, words.telegram)
+      alerts.problem = ''
+      return done
+    } catch (error) {
+      return failure(error)
+    }
+  })
+
   orca.panels.handle('agents.get', async () => plain(await agents.list()))
   orca.panels.handle('agents.choose', async ({ id }) => plain(await agents.choose(id)))
   orca.panels.handle('agents.tuning', async ({ agent }) => plain(await agents.tuning(agent)))
@@ -739,13 +789,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     const project = aimed(target)
     if (!project) return moved()
     try {
-      // An open queue keeps its own sources, so it is the queue that names them. Before 1.6.2 it did not.
-      const { sources }: { sources?: string[] } = await call(ap, project.path, ['queue'])
-      if (sources && !sources.length) return { items: [], sources }
-      const source = sources && sources.length > 1 ? sources.find((one) => one === wanted) ?? sources[0] : undefined
-      const { items } = await call(ap, project.path, ['available', ...from(source)]).catch((error) => {
-        throw /choose --source/.test(error.message) ? new ApError('oldSources', error.message) : error
+      // An open queue keeps its own sources, so it is the queue that names them. Before 1.6.2 it did not. A
+      // closed one is read by the Autopilot that ran it, which may not know the settings of today.
+      let { sources }: { sources?: string[] } = await call(ap, project.path, ['queue']).catch((error) => {
+        if (current(project) && !current(project)!.row.closed) throw error
+        return {}
       })
+      if (sources && !sources.length) return { items: [], sources }
+      const choose = () => (sources && sources.length > 1 ? sources.find((one) => one === wanted) ?? sources[0] : undefined)
+      const read = () => call(ap, project.path, ['available', ...from(choose())])
+      const { items } = await read().catch((error) => {
+        // Without a name Autopilot refuses to guess and lists them all.
+        const names = /choose --source from (\[.*\])/.exec(error.message)?.[1]
+        if (sources || !names) throw error
+        sources = JSON.parse(names)
+        return read()
+      })
+      const source = choose()
       const free = items.filter((one: any) => !one.jobId).map((one: any): Item => {
         const { key, name } = taskTitle({ source: { key: one.key, document: { path: one.path } } })
         return {
@@ -939,6 +999,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     ap = String((await orca.settings.get('command')) ?? '')
     runs.command = ap
     runs.clear()
+    const selected = await orca.settings.get('telegramBot')
+    if (closed) return
+    notify(typeof selected === 'string' ? selected : '')
     focused = undefined
     await focus(await orca.host.call('workspace.readContext'))
   }
@@ -948,6 +1011,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     closed = true
     stopping.abort()
     settings.dispose()
+    notify('')
     runs.stop()
     session?.stop()
     for (const voice of voices.values()) voice.stream.stop()

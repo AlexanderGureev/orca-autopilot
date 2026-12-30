@@ -25,8 +25,8 @@ my $q = $input->{request};
 my ($step) = $q->{nodeId} =~ m{([^/]+)$};
 my $pace = setting('pace') || 1;
 # A continued step keeps its session, any other attempt opens a new one.
-my ($session) = grep { defined } map { $ARGV[$_] =~ /^(?:--)?resume$/ ? $ARGV[$_ + 1] : undef } 0 .. $#ARGV;
-$session //= "demo-$q->{runId}-$q->{attemptId}" =~ tr{/:}{--}r;
+my ($resumed) = grep { defined } map { $ARGV[$_] =~ /^(?:--)?resume$/ ? $ARGV[$_ + 1] : undef } 0 .. $#ARGV;
+my $session = $resumed // "demo-$q->{runId}-$q->{attemptId}" =~ tr{/:}{--}r;
 $| = 1;
 
 my %ru = setting('lang') ne 'ru' ? () : (
@@ -107,8 +107,10 @@ sub reply {
     exit;
 }
 
+my $gone = $resumed && setting('fail') eq "$step lost";
 emit($codex ? {type => 'thread.started', thread_id => $session}
-            : {type => 'system', subtype => 'init', session_id => $session});
+            : {type => 'system', subtype => 'init', session_id => $session}) unless $gone;
+emit({type => 'turn.started'}) if $codex && !$gone;
 
 my %plans = (
     'export-csv'     => ['Adding a Download CSV button to the order table.', 'Checking the export on an empty table.'],
@@ -121,9 +123,25 @@ my %plans = (
     'order-notes'    => ['Adding a note field to the order card.', 'Checking that the note is saved.'],
 );
 
-if (setting('fail') eq $step) {
-    say_line('The schema of the order table is missing.');
-    reply({status => 'failed', message => 'Could not find the schema of the order table.'});
+# DEMO_FAIL is a step and how it fails: with a word of the agent, at the limit of the provider, or at
+# the limit with a conversation that nobody can continue later.
+my ($fails, $how) = split ' ', setting('fail');
+if (($fails // '') eq $step) {
+    if (!$how) {
+        say_line('The schema of the order table is missing.');
+        reply({status => 'failed', message => 'Could not find the schema of the order table.'});
+    }
+    if ($gone) {
+        emit($codex ? {type => 'error', error => {code => 'thread_not_found'}}
+                    : {type => 'result', is_error => JSON::PP::true, error => {code => 'session_not_found'}});
+        exit 1;
+    }
+    say_line($plans{'dark-theme'}[0]);
+    use_tool('Read', 'src/orders.txt');
+    emit($codex ? {type => 'turn.failed', error => {message => 'The usage limit is reached.'}}
+                : {type => 'result', subtype => 'error_during_execution', session_id => $session,
+                   is_error => JSON::PP::true, api_error_status => 429});
+    exit 1;
 }
 
 # Tasks 016 and 017 change the same line, so the second one meets a conflict.
